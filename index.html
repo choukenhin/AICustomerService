@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>いいもの本舗 · チャットサポート</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body class="front">
+  <section class="chat">
+    <div class="chat-head">
+      <div class="avatar big">AI</div>
+      <div class="chat-head-text">
+        <div class="title">いいもの本舗 · チャットサポート</div>
+        <div class="sub" id="status"><i class="dot"></i>オンライン</div>
+      </div>
+      <button id="reset" class="icon-btn" title="新しい会話を始める">↻ 新しい会話</button>
+    </div>
+    <div class="messages" id="messages"></div>
+    <div class="composer">
+      <input id="input" placeholder="ご質問を入力してください（例：送料はいくらですか？）" autocomplete="off">
+      <button id="send" class="primary">送信</button>
+    </div>
+    <p class="privacy">
+      チャットの内容はサービス品質向上のため記録され、一定期間後に自動削除されます。
+      お名前・住所・電話番号・カード番号などの個人情報は入力しないでください。
+      回答は AI により自動生成されるため、正確でない場合があります。
+    </p>
+  </section>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

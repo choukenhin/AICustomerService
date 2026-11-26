@@ -1,0 +1,4 @@
+# テスト用の依存（本番には不要）
+# 実行： .venv/Scripts/python -m pytest
+pytest>=8.0
+httpx>=0.27

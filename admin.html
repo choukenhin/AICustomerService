@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>サポート管理画面</title>
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/admin.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="logo">📋 AI カスタマーサポート · 管理画面</div>
+    <div class="actions">
+      <button id="llm-chip" class="llm-chip" title="AI モデル設定"><i class="dot gray" id="llm-dot"></i><span id="llm-text">-</span></button>
+      <a class="btn primary-link" href="/?demo=1" target="_blank">▶ 自動デモ</a>
+      <a class="btn" href="/" target="_blank">お客様画面を開く ↗</a>
+      <button id="logout">ログアウト</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="monitor">リアルタイム監視</button>
+    <button class="tab" data-tab="tickets">チケット <span class="tab-badge" id="tab-ticket-n" hidden></span></button>
+    <button class="tab" data-tab="knowledge">ナレッジベース</button>
+    <button class="tab" data-tab="settings">AI モデル設定</button>
+  </nav>
+
+  <!-- リアルタイム監視 -->
+  <section id="tab-monitor" class="tab-body">
+    <div class="stats admin-stats">
+      <div><b id="st-sessions">0</b><span>会話数</span></div>
+      <div><b id="st-questions">0</b><span>お客様の質問数</span></div>
+      <div title="回答を返せたかどうかによる自動判定です。お客様が実際に解決できたかは「満足度」をご覧ください"><b id="st-rate">-</b><span>AI 自己解決率（自動判定）</span></div>
+      <div><b id="st-sat">-</b><span>満足度（お客様評価）</span></div>
+      <div><b id="st-llm">0</b><span>AI モデル回答数</span></div>
+      <div><b id="st-handover">0</b><span>有人対応へ転送</span></div>
+      <div><b id="st-tickets">0</b><span>未完了チケット</span></div>
+    </div>
+
+    <div class="monitor-grid">
+      <!-- 会話一覧 -->
+      <div class="block list-block">
+        <div class="list-head">
+          <input id="search" type="search" placeholder="メッセージ内容で検索…" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="list-head">
+          <select id="cat-filter" class="cat-filter" title="分類で絞り込み（その分類のメッセージを含む会話を表示）">
+            <option value="">すべての分類</option>
+          </select>
+        </div>
+        <label class="toggle"><input type="checkbox" id="auto-refresh" checked> 3 秒ごとに自動更新</label>
+        <label class="toggle"><input type="checkbox" id="follow" checked> 最新の会話を自動表示</label>
+        <ul id="session-list" class="session-list"></ul>
+      </div>
+
+      <!-- 会話ログ -->
+      <div class="block detail-block">
+        <div id="detail-empty" class="muted center">← 左の一覧から会話を選択してください</div>
+        <div id="detail" hidden>
+          <div class="detail-head">
+            <div>
+              <div class="detail-title" id="d-title"></div>
+              <div class="muted" id="d-meta"></div>
+            </div>
+            <button id="d-delete" class="danger">会話を削除</button>
+          </div>
+          <div class="muted hint">お客様のメッセージをクリックすると分析結果を表示します →</div>
+          <div id="d-messages" class="messages"></div>
+        </div>
+      </div>
+
+      <!-- メッセージ分析 -->
+      <div class="analysis">
+        <div class="block">
+          <h3>メッセージ分析</h3>
+          <div id="a-empty" class="muted">お客様のメッセージを選択してください</div>
+          <div id="a-body" hidden>
+            <div class="a-text" id="a-text"></div>
+            <div class="kv"><span>分類</span><b id="a-category">-</b></div>
+            <div class="kv"><span>対応方式</span><b id="a-handling">-</b></div>
+            <div class="kv"><span>意図</span><b id="a-intent">-</b></div>
+            <div class="kv"><span>信頼度</span><b id="a-conf">-</b></div>
+            <div class="bar"><i id="a-conf-bar"></i></div>
+            <div class="kv"><span>一致</span><b id="a-hit">-</b></div>
+            <div class="kv"><span>感情</span><b id="a-senti" class="pill green">-</b></div>
+            <div class="kv"><span>入力待ち項目</span><b id="a-slots">なし</b></div>
+            <div class="kv"><span>回答元</span><b id="a-source">-</b></div>
+          </div>
+        </div>
+        <div class="block">
+          <h3>処理フロー</h3>
+          <ol class="trace" id="a-trace"><li class="muted">—</li></ol>
+        </div>
+        <div class="block">
+          <h3>この会話のチケット</h3>
+          <ul class="tickets" id="a-tickets"><li class="muted">チケットはありません</li></ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- チケット -->
+  <section id="tab-tickets" class="tab-body" hidden>
+    <div class="block ticket-block">
+      <div class="ticket-filters">
+        <button class="filter active" data-status="">すべて</button>
+        <button class="filter" data-status="未対応">未対応</button>
+        <button class="filter" data-status="対応中">対応中</button>
+        <button class="filter" data-status="完了">完了</button>
+      </div>
+      <table class="ticket-table">
+        <thead><tr><th>受付番号</th><th>種別</th><th>内容</th><th>会話</th><th>作成日時</th><th>ステータス</th></tr></thead>
+        <tbody id="ticket-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ナレッジベース -->
+  <section id="tab-knowledge" class="tab-body" hidden>
+    <div class="block kb-head">
+      <div>
+        <div><b>取得元：</b><a id="kb-source" target="_blank" rel="noopener"></a></div>
+        <div class="muted" id="kb-meta"></div>
+      </div>
+      <button id="kb-crawl" class="primary">⟳ 公式サイトから再取得</button>
+    </div>
+    <div class="block">
+      <input id="kb-search" class="kb-search" type="search" autocomplete="off" placeholder="ナレッジベースを絞り込み…（例：送料、ニトリル）">
+    </div>
+    <div class="kb-grid">
+      <div class="block"><h3>FAQ（<span id="kb-faq-n">0</span>）</h3><div id="kb-faqs" class="kb-list"></div></div>
+      <div class="block"><h3>商品（<span id="kb-prod-n">0</span>）</h3><div id="kb-products" class="kb-list"></div></div>
+    </div>
+    <div class="block"><h3>店舗情報ページ</h3><div id="kb-pages" class="kb-list"></div></div>
+  </section>
+
+  <!-- AI モデル設定 -->
+  <section id="tab-settings" class="tab-body" hidden>
+    <div class="block settings-block">
+      <h3>AI モデル接続</h3>
+      <div class="kv"><span>状態</span><b id="cfg-status">-</b></div>
+      <div class="kv"><span>モデル</span><b id="cfg-model">-</b></div>
+      <div class="kv"><span>保存済みのキー</span><b id="cfg-key">-</b></div>
+      <div class="kv"><span>API エンドポイント</span><b id="cfg-url">-</b></div>
+      <div class="kv"><span>キーの保存場所</span><b id="cfg-source">-</b></div>
+      <div class="kv"><span>本日の AI 回答数 / 上限</span><b id="cfg-usage">-</b></div>
+      <div class="kv"><span>会話ログの保存期間</span><b id="cfg-retention">-</b></div>
+
+      <div id="cfg-env-note" class="test-result info" hidden>
+        API キーはサーバーの環境変数（<code>ANTHROPIC_API_KEY</code>）で管理されています。変更する場合はサーバーの
+        <code>/etc/ai-support.env</code> を編集し、<code>sudo systemctl restart ai-support</code> を実行してください。
+      </div>
+
+      <label class="field-label" for="new-key">API キー <span class="muted">（保存済みの場合、空欄なら変更しません）</span></label>
+      <div class="key-row">
+        <input id="new-key" type="password" placeholder="sk-ant-..." autocomplete="new-password" data-1p-ignore data-lpignore="true" spellcheck="false">
+        <button type="button" id="toggle-new-key" title="表示／非表示">👁</button>
+      </div>
+      <label class="field-label" for="new-url">API エンドポイント <span class="muted">（空欄 = 公式。プロキシ・中継サーバー利用時のみ入力）</span></label>
+      <input id="new-url" type="url" placeholder="https://api.anthropic.com" spellcheck="false">
+
+      <div id="cfg-result" class="test-result" hidden></div>
+
+      <div class="dialog-actions">
+        <button id="cfg-clear" class="danger">接続を解除してキーを削除</button>
+        <span class="spacer"></span>
+        <button id="cfg-test">接続テスト</button>
+        <button id="cfg-save" class="primary">保存</button>
+      </div>
+      <p class="muted">🔒 画面には先頭と末尾の数文字のみ表示されます。本番環境ではキーを環境変数で管理し、データベースには保存しません。未接続の場合、お客様画面はルールエンジンのみで回答します。</p>
+    </div>
+  </section>
+
+  <script src="js/admin.js"></script>
+</body>
+</html>

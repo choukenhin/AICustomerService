@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+backend/.venv/
+.venv/
+
+# 秘密情報・実行時データ（リポジトリに含めない）
+backend/.env
+backend/data/app.db
+backend/data/app.db-wal
+backend/data/app.db-shm
+backend/data/admin_password.txt
+backend/data/secret_key
+backend/data/*.tmp

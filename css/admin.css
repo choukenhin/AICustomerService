@@ -1,0 +1,103 @@
+.tabs { display: flex; gap: 4px; padding: 12px 20px 0; flex-wrap: wrap; }
+.tab { border-radius: 8px 8px 0 0; border-bottom: none; }
+.tab.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.tab-badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--red); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+.tab-body { flex: 1; padding: 0 20px 16px; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.tab-body[hidden] { display: none; }
+a.primary-link { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+.admin-stats { grid-template-columns: repeat(6, 1fr); padding-top: 12px; }
+.admin-stats div { background: var(--card); border: 1px solid var(--line); }
+
+/* リアルタイム監視：会話一覧 | 会話ログ | 分析 */
+.monitor-grid { flex: 1; display: grid; grid-template-columns: 300px 1fr 340px; gap: 12px; min-height: 0; }
+.list-block, .detail-block { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.list-head { display: flex; gap: 6px; margin-bottom: 6px; }
+.list-head input, .settings-block input {
+  flex: 1; font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); outline: none; min-width: 0; width: 100%;
+}
+.toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin: 2px 0; cursor: pointer; }
+.session-list { list-style: none; margin: 6px 0 0; padding: 0; overflow-y: auto; flex: 1; }
+.session-list li { padding: 9px 10px; border-radius: 8px; cursor: pointer; border-bottom: 1px solid var(--line); }
+.session-list li:hover { background: var(--bg); }
+.session-list li.active { background: var(--primary-soft); }
+.session-list .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-list .m { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.dot.live { animation: pulse 1.4s infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+.badge { font-size: 11px; padding: 0 6px; border-radius: 5px; background: var(--bg); color: var(--muted); }
+.badge.orange { color: var(--orange); background: color-mix(in srgb, var(--orange) 12%, transparent); }
+.badge.blue { color: var(--primary); background: var(--primary-soft); }
+/* 分類（docs/classification-requirements.md） */
+.cat-filter {
+  flex: 1; font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); outline: none; min-width: 0; width: 100%; cursor: pointer;
+}
+.cat-filter.on { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+.badge.cat { color: var(--text); border: 1px solid var(--line); background: var(--card); }
+.badge.cat.risk { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
+.meta-line .badge { margin-left: 2px; }
+.msg.cat-hit .bubble { box-shadow: 0 0 0 2px var(--primary); }
+
+.detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.detail-title { font-weight: 600; }
+.hint { font-size: 12px; padding-top: 6px; }
+#detail { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+#detail[hidden] { display: none; }
+#d-messages { padding: 12px 4px; }
+.msg.clickable { cursor: pointer; }
+.msg.clickable:hover .bubble { filter: brightness(1.08); }
+.msg.selected .bubble { outline: 3px solid color-mix(in srgb, var(--orange) 70%, transparent); outline-offset: 1px; }
+.meta-line { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.meta-line .senti { color: var(--red); }
+.center { margin: auto; text-align: center; padding: 40px 0; }
+
+.analysis { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; }
+.a-text { font-size: 13px; background: var(--bg); border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; word-break: break-word; }
+
+/* チケット */
+.ticket-block { margin-top: 12px; overflow-x: auto; }
+.ticket-filters { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.filter.active { background: var(--primary-soft); color: var(--primary); border-color: var(--primary); }
+.ticket-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ticket-table th, .ticket-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.ticket-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.ticket-table a { color: var(--primary); }
+.status-select { font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+.status-select.st-0 { color: var(--red); }
+.status-select.st-1 { color: var(--orange); }
+.status-select.st-2 { color: var(--green); }
+
+/* 設定 */
+.settings-block { max-width: 560px; margin-top: 12px; }
+.settings-block code { background: var(--bg); padding: 1px 6px; border-radius: 4px; }
+
+/* ナレッジベース */
+#tab-knowledge { overflow-y: auto; padding-top: 12px; }
+.kb-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.kb-head a { color: var(--primary); }
+.kb-search {
+  width: 100%; font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); outline: none;
+}
+.kb-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.kb-list details { border-bottom: 1px solid var(--line); padding: 7px 0; font-size: 13px; }
+.kb-list summary { cursor: pointer; }
+.kb-list p { margin: 6px 0 0 4px; }
+.kb-list a { color: var(--primary); }
+.price { color: var(--red); }
+
+@media (max-width: 1200px) {
+  .monitor-grid { grid-template-columns: 260px 1fr; }
+  .analysis { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); }
+  .admin-stats { grid-template-columns: repeat(3, 1fr); }
+}
+@media (max-width: 860px) {
+  .tabs, .tab-body { padding-left: 16px; padding-right: 16px; }
+  .monitor-grid, .kb-grid { grid-template-columns: 1fr; }
+  .analysis { grid-template-columns: 1fr; }
+  .admin-stats { grid-template-columns: repeat(2, 1fr); }
+  .list-block { max-height: 40vh; }
+  .detail-block { min-height: 60vh; }
+}

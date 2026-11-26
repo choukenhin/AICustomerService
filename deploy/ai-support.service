@@ -1,0 +1,28 @@
+[Unit]
+Description=AI Customer Support (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=aisupport
+Group=aisupport
+WorkingDirectory=/opt/ai-support/backend
+EnvironmentFile=/etc/ai-support.env
+Environment=PYTHONIOENCODING=utf-8
+# 127.0.0.1 のみで待ち受け、外部からは Nginx 経由でアクセスさせる
+# レート制限をメモリで管理しているため、ワーカーは 1 つ
+ExecStart=/opt/ai-support/backend/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1
+Restart=always
+RestartSec=3
+# メモリ不足のとき、このサービスより先に他のプロセスが終了されるようにする（低メモリサーバー対策）
+OOMScoreAdjust=-300
+
+# セキュリティ強化：データディレクトリ以外は書き込み不可
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/ai-support/backend/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,128 @@
+"""
+AI 回答（Claude）
+
+役割：
+  AI キーが設定されているとき、ナレッジ一致・未識別の質問に Claude が回答する。
+  Claude の役割は「ナレッジベースを根拠に、お客様の言語で回答する」テキスト生成に限定する。
+
+設計上の注意（v2 #3：LLM 経路を一本化）：
+  - ツール（関数呼び出し）は使わない。注文照会・配送・返金などの業務操作は engine.py が
+    確定的に処理し（本人確認・実行前確認つき）、FAQ・商品・店舗情報は system プロンプトに
+    まるごと含めてある。したがって Claude が検索ツールや注文取得ツールを呼ぶ必要はない。
+    以前は非ストリーミング経路だけツールを使い、ストリーミング経路は使わない、という不一致が
+    あったが、両経路ともツール無しに統一した（挙動が一致し、保守も単純になる）。
+  - 返品・不良・クレーム、健康・お肌の相談、値引き交渉は、そもそも engine.py 側で LLM に
+    渡さず有人対応へ引き継ぐ（要件③）。system プロンプトでも念のため抑止する。
+  - 会話履歴はサーバー側（DB）で保持する。ブラウザから履歴を受け取らない（improvements #3）。
+  - Claude が生成するテキストは管理画面でそのまま HTML 表示されるため、LLM 出力は
+    Markdown 風の限定的な変換のみを行い、生の HTML は無効化する（improvements #1：XSS 対策）。
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from typing import Optional
+
+import anthropic
+
+# 既定は Haiku 5.5。複雑な質問だけ上位モデルに回したい場合は MODEL を "claude-opus-5-5" に。
+MODEL = "claude-haiku-5-5"
+MODEL_SIMPLE = "claude-haiku-5-5"
+
+REFUSAL_REPLY = ("申し訳ございません。このご質問にはお答えできません。"
+                 "「有人対応」とご入力いただくと担当スタッフにおつなぎします。")
+
+
+# ============================================================
+# LLM 出力の無害化（improvements #1）
+# ============================================================
+
+_URL = re.compile(r"https?://[^\s<）)」]+")
+
+
+def render_llm_text(text: str) -> str:
+    """Claude の出力（プレーンテキスト／Markdown 風）を安全な HTML に変換する。
+
+    まず全体を escape し、その後に限定的な装飾（リンク・太字・改行）だけを許可する。
+    これにより、モデルが生の HTML を出しても実行されない。
+    """
+    s = html.escape(text, quote=True)
+    s = _URL.sub(lambda m: f'<a href="{m.group(0)}" target="_blank" rel="noopener">{m.group(0)}</a>', s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"^#{1,4}\s*(.+)$", r"<b>\1</b>", s, flags=re.M)
+    s = s.replace("\n", "<br>")
+    return s
+
+
+HISTORY_MAX_MESSAGES = 10
+
+
+def trim_history(history: list[dict], limit: int = HISTORY_MAX_MESSAGES) -> list[dict]:
+    """直近 limit 件に絞り、先頭が user になるようにする（v3 #4）。
+
+    DB の履歴は user/assistant の交互なので、単純に末尾 10 件を取ると
+    11 ターン目以降は先頭が assistant になる。Messages API は会話が user から
+    始まることを前提にしているため、先頭の assistant を落とす。
+    """
+    msgs = history[-limit:]
+    while msgs and msgs[0].get("role") != "user":
+        msgs = msgs[1:]
+    return msgs
+
+
+# ============================================================
+# エージェント（ツール無し・ナレッジは system に同梱）
+# ============================================================
+
+class Agent:
+    def __init__(self, client: anthropic.Anthropic, system_prompt: str, engine, *, simple: bool = False):
+        self.client = client
+        self.system_prompt = system_prompt
+        self.engine = engine
+        self.model = MODEL_SIMPLE if simple else MODEL
+
+    def _system(self):
+        # ナレッジベースを system に入れ、プロンプトキャッシュを有効化する
+        return [{"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}]
+
+    def reply(self, history: list[dict]) -> dict:
+        """非ストリーミングで 1 ターン回答する。Returns: {text(HTML), raw, trace, model, refusal}。
+
+        v5 #6：refusal（回答拒否）を返し、呼び出し側が「解決」に数えないようにする。
+        """
+        resp = self.client.messages.create(
+            model=self.model,
+            max_tokens=1024,
+            system=self._system(),
+            messages=trim_history(history),
+            output_config={"effort": "low"},
+        )
+        refusal = getattr(resp, "stop_reason", None) == "refusal"
+        if refusal:
+            raw = REFUSAL_REPLY
+        else:
+            raw = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
+        trace = [{"step": "AI モデル", "detail": f"{self.model} が回答（ナレッジ付き）"
+                  + ("・回答拒否" if refusal else "")}]
+        return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal}
+
+    def stream_reply(self, history: list[dict], info: Optional[dict] = None):
+        """回答をトークン単位で yield する（improvements #13）。
+
+        v5 #6：info を渡すと、終了後に info["refusal"]（回答拒否だったか）を設定する。
+        """
+        with self.client.messages.stream(
+            model=self.model,
+            max_tokens=1024,
+            system=self._system(),
+            messages=trim_history(history),
+            output_config={"effort": "low"},
+        ) as stream:
+            for text in stream.text_stream:
+                if text:
+                    yield text
+            if info is not None:
+                final = getattr(stream, "get_final_message", None)
+                msg = final() if final else None
+                info["refusal"] = getattr(msg, "stop_reason", None) == "refusal"

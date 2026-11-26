@@ -1,0 +1,1391 @@
+"""
+AI カスタマーサポート - バックエンド
+
+機能：
+  1. お客様向け API（公開）：ステータス確認、AI 回答、会話ログの記録、ナレッジベース取得
+  2. 管理 API（要ログイン）：AI モデル設定、会話ログ閲覧、チケット管理、ナレッジベース再取得
+  3. 不正利用対策：IP ごとのレート制限、入力サイズ制限、AI 呼び出しの 1 日あたり上限
+  4. 会話ログの自動削除（保存期間を過ぎたもの）
+  5. 画面の配信：お客様画面 /、管理画面 /admin
+
+設定は環境変数（または backend/.env）で行う。一覧は deploy/ai-support.env.example を参照。
+
+起動（ローカル）：start.bat
+起動（サーバー）：deploy/ の systemd ユニットを参照
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import anthropic
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import agent
+import engine
+
+BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = BASE_DIR.parent
+DATA_DIR = BASE_DIR / "data"
+DB_PATH = DATA_DIR / "app.db"
+DATA_DIR.mkdir(exist_ok=True)
+
+
+# ============================================================
+# 設定（環境変数）
+# ============================================================
+
+def _load_dotenv(path: Path) -> None:
+    """backend/.env があれば読み込む（既に設定済みの環境変数は上書きしない）。"""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+APP_ENV = os.environ.get("APP_ENV", "development")
+IS_PROD = APP_ENV == "production"
+
+log = logging.getLogger("ai-support")
+
+# v3 #6：モデル ID は agent.py の 1 か所で管理する（接続テスト・ステータス表示も同じモデル）
+MODEL = agent.MODEL
+DEFAULT_BASE_URL = "https://api.anthropic.com"
+ENV_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+ENV_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+# 画面から API キーを保存できるのは、環境変数で未設定 かつ 開発環境のときだけ
+KEY_EDITABLE = not ENV_API_KEY and not IS_PROD
+
+ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+RETENTION_DAYS = _env_int("RETENTION_DAYS", 90)          # 会話ログの保存日数（0 = 削除しない）
+LLM_DAILY_LIMIT = _env_int("LLM_DAILY_LIMIT", 2000)      # AI 呼び出しの 1 日あたり上限（全体）
+CHAT_RATE_PER_MIN = _env_int("CHAT_RATE_PER_MIN", 10)    # AI 呼び出し（Claude）の IP ごと 1 分あたり上限
+# v2 #1：通常のメッセージ（ルール回答を含む）はもっと緩く。安いので AI 呼び出しとは別枠にする。
+TURN_RATE_PER_MIN = _env_int("TURN_RATE_PER_MIN", 40)    # 1 ターン全体の IP ごと 1 分あたり上限
+# v2 #3：同時に走る AI 呼び出し（特にストリーミング）の数を制限し、ワーカースレッド枯渇を防ぐ。
+LLM_MAX_CONCURRENCY = _env_int("LLM_MAX_CONCURRENCY", 16)
+# v2 #4：system プロンプトに入れるナレッジの上限（肥大化・コスト暴走の防止。デモ規模では全件入る）。
+KB_PROMPT_MAX_FAQS = _env_int("KB_PROMPT_MAX_FAQS", 300)
+KB_PROMPT_MAX_PRODUCTS = _env_int("KB_PROMPT_MAX_PRODUCTS", 120)
+KB_PROMPT_MAX_PAGES = _env_int("KB_PROMPT_MAX_PAGES", 12)
+KB_PROMPT_PAGE_CHARS = _env_int("KB_PROMPT_PAGE_CHARS", 3500)
+
+SESSION_ACTIVE = "対応中"
+SESSION_HANDOVER = "有人対応へ転送"
+TICKET_STATUSES = ("未対応", "対応中", "完了")
+
+
+def _persistent_secret(filename: str, env_name: str, nbytes: int) -> tuple[str, bool]:
+    """環境変数があればそれを使う。なければ data/ にランダム値を生成して保存する。"""
+    v = os.environ.get(env_name, "").strip()
+    if v:
+        return v, False
+    p = DATA_DIR / filename
+    if p.exists():
+        return p.read_text(encoding="utf-8").strip(), True
+    v = secrets.token_urlsafe(nbytes)
+    p.write_text(v, encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return v, True
+
+
+ADMIN_PASSWORD, ADMIN_PASSWORD_FROM_FILE = _persistent_secret("admin_password.txt", "ADMIN_PASSWORD", 12)
+SECRET_KEY, _ = _persistent_secret("secret_key", "SECRET_KEY", 32)
+
+
+# ============================================================
+# データベース（SQLite：単一ファイル・設定不要）
+# ============================================================
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id          TEXT PRIMARY KEY,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL,
+    status      TEXT NOT NULL DEFAULT '対応中',   -- 対応中 / 有人対応へ転送
+    title       TEXT NOT NULL DEFAULT '',
+    pending     TEXT,                             -- マルチターン継続状態（JSON）
+    verified    TEXT                              -- 本人確認済み注文番号（JSON 配列）
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role        TEXT NOT NULL,                  -- user / bot
+    content     TEXT NOT NULL,                  -- user: 原文 / bot: HTML
+    intent      TEXT,
+    sentiment   TEXT,
+    source      TEXT,                           -- rule / faq / llm
+    meta        TEXT,                           -- 分析データ（信頼度・処理フローなど、JSON）
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
+CREATE TABLE IF NOT EXISTS tickets (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    reason      TEXT NOT NULL,                  -- 有人対応 / 返金申請
+    detail      TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT '未対応',  -- 未対応 / 対応中 / 完了
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+"""
+
+COLUMN_MIGRATIONS = [
+    ("messages", "meta", "ALTER TABLE messages ADD COLUMN meta TEXT"),
+    ("sessions", "pending", "ALTER TABLE sessions ADD COLUMN pending TEXT"),
+    ("sessions", "verified", "ALTER TABLE sessions ADD COLUMN verified TEXT"),
+    ("sessions", "category", "ALTER TABLE sessions ADD COLUMN category TEXT"),   # 会話の主分類
+]
+CATEGORY_VERSION = "2"   # 分類体系のバージョン（docs/classification-requirements.md）。変わったら再分類する
+
+# 旧バージョン（中国語）で保存された値を日本語に置き換える（何度実行しても安全）
+VALUE_MIGRATIONS = {
+    ("sessions", "status"): {"进行中": SESSION_ACTIVE, "已转人工": SESSION_HANDOVER},
+    ("tickets", "status"): {"待处理": "未対応", "处理中": "対応中", "已完成": "完了"},
+    ("tickets", "reason"): {"转人工": "有人対応", "退款申请": "返金申請"},
+    ("messages", "sentiment"): {"中性": "中立", "负面": "ネガティブ", "愤怒": "怒り"},
+    ("messages", "intent"): {
+        "问候": "挨拶", "查询订单": "注文照会", "物流查询": "配送状況", "申请退款": "返金申請",
+        "转人工": "有人対応", "致谢/结束": "お礼・終了", "商品咨询": "商品の問い合わせ", "未识别": "未識別",
+    },
+}
+
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")   # 読み書きの同時実行に強くする
+        conn.executescript(SCHEMA)
+        for table, col, sql in COLUMN_MIGRATIONS:
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                conn.execute(sql)
+        for (table, col), mapping in VALUE_MIGRATIONS.items():
+            for old, new in mapping.items():
+                conn.execute(f"UPDATE {table} SET {col} = ? WHERE {col} = ?", (new, old))
+        conn.execute("UPDATE messages SET intent = 'FAQ・' || substr(intent, 5) WHERE intent LIKE 'FAQ·%'")
+        # v2 #8：集計（解決率・満足度）を速くするため、meta の値を仮想生成列にして索引を張る。
+        # 全表スキャン＋JSON 抽出を避ける。古い SQLite で未対応なら黙って諦める。
+        try:
+            # 生成列は PRAGMA table_info には出ないので table_xinfo で確認する
+            # （以前は table_info を使っていたため、既存 DB では毎回 ALTER が失敗し、後続の索引作成が飛ばされていた）
+            mcols = {r["name"] for r in conn.execute("PRAGMA table_xinfo(messages)")}
+            if "m_solved" not in mcols:
+                conn.execute("ALTER TABLE messages ADD COLUMN m_solved INTEGER "
+                             "GENERATED ALWAYS AS (json_extract(meta, '$.solved')) VIRTUAL")
+            if "m_feedback" not in mcols:
+                conn.execute("ALTER TABLE messages ADD COLUMN m_feedback INTEGER "
+                             "GENERATED ALWAYS AS (json_extract(meta, '$.feedback')) VIRTUAL")
+            if "m_category" not in mcols:
+                conn.execute("ALTER TABLE messages ADD COLUMN m_category TEXT "
+                             "GENERATED ALWAYS AS (json_extract(meta, '$.category')) VIRTUAL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(m_category, session_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_solved ON messages(m_solved)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_feedback ON messages(m_feedback)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source)")
+        except sqlite3.OperationalError:
+            pass
+        if IS_PROD:
+            # 本番では API キーを DB に置かない（環境変数で管理する）
+            conn.execute("DELETE FROM settings WHERE key = 'api_key'")
+        _reclassify_if_needed(conn)
+
+
+def _reclassify_if_needed(conn) -> None:
+    """分類体系が変わったら、保存済みのお客様メッセージと会話の主分類を新ルールで付け直す（要件 D-4）。
+    バージョンを settings に記録するので、何度起動しても 1 回だけ実行される。"""
+    row = conn.execute("SELECT value FROM settings WHERE key = 'category_version'").fetchone()
+    if row and row["value"] == CATEGORY_VERSION:
+        return
+    rows = conn.execute(
+        "SELECT id, session_id, content, intent, meta FROM messages WHERE role = 'user' ORDER BY session_id, id"
+    ).fetchall()
+    session_cat: dict[str, str] = {}
+    prev: dict[str, Optional[dict]] = {}          # 会話ごとの直前の pending
+    for r in rows:
+        meta = json.loads(r["meta"]) if r["meta"] else {}
+        intent_id, forced = engine.intent_id_from_name(r["intent"])
+        p = prev.get(r["session_id"])
+        in_flow = any(h in ("会話の文脈", "確認：取消") for h in (meta.get("hit") or []))
+        ctx = p.get("intent") if p and in_flow else None
+        cat = engine.categorize(r["content"], intent_id, forced, ctx)
+        meta["category"] = cat
+        conn.execute("UPDATE messages SET meta = ? WHERE id = ?", (json.dumps(meta, ensure_ascii=False), r["id"]))
+        session_cat[r["session_id"]] = engine.merge_session_category(session_cat.get(r["session_id"]), cat)
+        prev[r["session_id"]] = meta.get("pending")
+    for sid, cat in session_cat.items():
+        conn.execute("UPDATE sessions SET category = ? WHERE id = ?", (cat, sid))
+    conn.execute("INSERT INTO settings(key, value) VALUES('category_version', ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (CATEGORY_VERSION,))
+
+
+def get_setting(name: str, default: str = "") -> str:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (name,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(name: str, value: str) -> None:
+    with db() as conn:
+        if value:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (name, value),
+            )
+        else:
+            conn.execute("DELETE FROM settings WHERE key = ?", (name,))
+
+
+def current_api_key() -> str:
+    return ENV_API_KEY or ("" if IS_PROD else get_setting("api_key"))
+
+
+def current_base_url() -> str:
+    return ENV_BASE_URL or get_setting("base_url")
+
+
+def mask_key(key: str) -> str:
+    if not key:
+        return ""
+    return key[:7] + "…" + key[-4:] if len(key) > 14 else "設定済み"
+
+
+EMPTY_SESSION_TTL = 86400   # v5 #10：メッセージの無い会話は作成から 1 日で削除する
+
+
+def purge_old_sessions() -> int:
+    """保存期間を過ぎた会話（メッセージ・チケットを含む）と、放置された空の会話を削除する。"""
+    now = time.time()
+    n = 0
+    with db() as conn:
+        # v5 #10：画面を開いただけ・スクリプトで大量作成された空の会話は、保存期間に関係なく掃除する
+        n += conn.execute(
+            "DELETE FROM sessions WHERE created_at < ? "
+            "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)",
+            (now - EMPTY_SESSION_TTL,),
+        ).rowcount
+        if RETENTION_DAYS > 0:
+            n += conn.execute("DELETE FROM sessions WHERE updated_at < ?",
+                              (now - RETENTION_DAYS * 86400,)).rowcount
+    return n
+
+
+# ============================================================
+# 不正利用対策
+# ============================================================
+
+class RateLimiter:
+    """IP ごとのスライディングウィンドウ方式レート制限（単一プロセス用のメモリ実装）。
+
+    improvements #17：この実装はプロセス内メモリのため、単一 worker（現在の構成：
+    deploy/ai-support.service は --workers 1）でのみ正しく動く。worker を増やす・複数台に
+    スケールする場合は、カウンタを共有ストア（Redis 等）に移す必要がある。
+    その際は allow() を Redis の INCR + EXPIRE、または ZADD/ZREMRANGEBYSCORE による
+    スライディングウィンドウに置き換える。AI 回答の 1 日上限は既に DB（settings）に
+    保存しているため worker 間で共有される。Nginx 側の limit_req も多層防御として機能する。
+    """
+
+    def __init__(self) -> None:
+        self.hits: dict[str, deque] = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def allow(self, key: str, limit: int, window: float) -> bool:
+        now = time.time()
+        with self.lock:
+            if len(self.hits) > 20000:   # メモリ肥大化を防ぐ
+                for k in [k for k, q in self.hits.items() if not q or q[-1] < now - 3600]:
+                    del self.hits[k]
+            q = self.hits[key]
+            while q and q[0] <= now - window:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            return True
+
+
+limiter = RateLimiter()
+
+
+# v2 #5：同一会話のターンを直列化する（pending/verified の読み書き競合を防ぐ）。
+# 単一プロセス（--workers 1）前提のメモリ実装。複数 worker 化する場合は DB ロック等に置き換える。
+# v3 #7：参照カウント付き。誰も使っていないロックだけを辞書から外すので、取得途中のロックが
+# 掃除されて同じ会話に別のロックが作られる、という競合が起きない（掃除も自動）。
+_session_locks: dict[str, list] = {}      # sid -> [Lock, 利用中の数]
+_session_locks_guard = threading.Lock()
+
+
+# v2 #3：同時 AI 呼び出し数の上限。ストリーミングは 1 リクエストがスレッドを長く占有するため、
+# これが無いと大量同時アクセスでワーカースレッドが枯渇しうる。空きが無ければ AI を使わず即応答する。
+_llm_slots = threading.BoundedSemaphore(LLM_MAX_CONCURRENCY)
+
+
+@contextmanager
+def session_lock(sid: str):
+    """同一会話のターンを直列化するコンテキストマネージャ。"""
+    with _session_locks_guard:
+        entry = _session_locks.get(sid)
+        if entry is None:
+            entry = _session_locks[sid] = [threading.Lock(), 0]
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _session_locks_guard:
+            entry[1] -= 1
+            if entry[1] == 0 and _session_locks.get(sid) is entry:
+                del _session_locks[sid]
+
+
+def client_ip(request: Request) -> str:
+    # Nginx 経由の場合、uvicorn の --proxy-headers により実際のクライアント IP が入る
+    return request.client.host if request.client else "unknown"
+
+
+def rate_limit(request: Request, bucket: str, limit: int, window: float = 60) -> None:
+    if not limiter.allow(f"{bucket}:{client_ip(request)}", limit, window):
+        raise HTTPException(429, "リクエストが多すぎます。しばらく時間をおいてから再度お試しください")
+
+
+def consume_daily_llm_quota() -> None:
+    """AI 呼び出し回数を日ごとに数え、上限を超えたら拒否する（想定外の課金を防ぐ）。"""
+    if LLM_DAILY_LIMIT <= 0:
+        return
+    key = "llm_count:" + time.strftime("%Y-%m-%d")
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        n = int(row["value"]) if row else 0
+        if n >= LLM_DAILY_LIMIT:
+            raise HTTPException(429, "本日の AI 回答の上限に達しました。「有人対応」とご入力いただくか、お問い合わせフォームをご利用ください")
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+            (key,),
+        )
+        conn.execute("DELETE FROM settings WHERE key LIKE 'llm_count:%' AND key < ?",
+                     ("llm_count:" + time.strftime("%Y-%m-%d", time.localtime(time.time() - 30 * 86400)),))
+
+
+def refund_daily_llm_quota() -> None:
+    """AI 呼び出しに失敗した場合、消費したカウントを 1 戻す（#4：失敗を課金分に数えない）。"""
+    if LLM_DAILY_LIMIT <= 0:
+        return
+    key = "llm_count:" + time.strftime("%Y-%m-%d")
+    with db() as conn:
+        conn.execute(
+            "UPDATE settings SET value = CAST(value AS INTEGER) - 1 "
+            "WHERE key = ? AND CAST(value AS INTEGER) > 0", (key,),
+        )
+
+
+# ============================================================
+# 管理者ログイン（署名付き Cookie）
+# ============================================================
+
+COOKIE_NAME = "admin_session"
+SESSION_TTL = 12 * 3600
+
+
+def _sign(payload: str) -> str:
+    # パスワードも鍵に含めるので、パスワードを変更すると既存のログインは無効になる
+    key = (SECRET_KEY + ADMIN_PASSWORD).encode()
+    return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+
+
+def make_admin_token() -> str:
+    payload = f"{int(time.time()) + SESSION_TTL}"
+    return f"{payload}.{_sign(payload)}"
+
+
+def is_admin(request: Request) -> bool:
+    tok = request.cookies.get(COOKIE_NAME, "")
+    if "." not in tok:
+        return False
+    exp, sig = tok.split(".", 1)
+    return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig, _sign(exp))
+
+
+def require_admin(request: Request) -> None:
+    if not is_admin(request):
+        raise HTTPException(401, "ログインが必要です")
+
+
+# ============================================================
+# ナレッジベース（crawler.py が iimono.co.jp から取得して生成）
+# ============================================================
+
+KB_PATH = DATA_DIR / "knowledge.json"
+_EMPTY_KB = {"faqs": [], "products": [], "pages": [], "shop": {}, "source": "", "crawled_at": ""}
+_kb_cache: dict[str, Any] = {"mtime": None, "data": None, "prompt": "", "engine": None}
+_kb_lock = threading.Lock()
+
+
+def _set_kb(mtime, data: dict) -> None:
+    kb = engine.Knowledge({**data, "brand": _brand_from_kb(data)})
+    _kb_cache.update(mtime=mtime, data=data, prompt=build_system_prompt(data),
+                     engine=engine.Engine(kb, demo_hints=not IS_PROD))   # v2 #2
+
+
+def load_kb() -> dict:
+    """ナレッジベースを読み込む。ファイルが更新されたら自動で再読み込み。
+
+    v5 #2：読み込みに失敗した（書き込み途中・壊れた JSON 等）場合は、直前に読めた版を使い続ける。
+    以前は例外がそのまま出て、その間すべての会話が 500 になっていた。
+    ファイルが無い場合も空のナレッジでエンジンを作る（以前は engine が None のままだった）。
+    """
+    mtime = KB_PATH.stat().st_mtime if KB_PATH.exists() else None
+    if _kb_cache["engine"] is not None and _kb_cache["mtime"] == mtime:
+        return _kb_cache["data"]
+    with _kb_lock:
+        if _kb_cache["engine"] is not None and _kb_cache["mtime"] == mtime:
+            return _kb_cache["data"]
+        if mtime is None:
+            _set_kb(None, dict(_EMPTY_KB))
+            return _kb_cache["data"]
+        if _kb_cache["engine"] is not None and _kb_cache.get("bad_mtime") == mtime:
+            return _kb_cache["data"]          # 壊れたままのファイルを毎回読み直さない（ログも 1 回だけ）
+        try:
+            data = json.loads(KB_PATH.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("knowledge.json の形式が不正です")
+            _set_kb(mtime, data)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("ナレッジベースを読み込めませんでした（直前の版を使います）：%s", e)
+            if _kb_cache["engine"] is None:
+                _set_kb(None, dict(_EMPTY_KB))
+            # ファイルが更新されたら（mtime が変われば）再読み込みを試みる
+            _kb_cache["bad_mtime"] = mtime
+    return _kb_cache["data"]
+
+
+def _brand_from_kb(data: dict) -> dict:
+    """knowledge.json の shop 情報から engine 用の brand を組み立てる。"""
+    shop = data.get("shop", {}) or {}
+    return {
+        "name": shop.get("name", "いいもの本舗"),
+        "botName": "AIサポート",
+        "workHours": shop.get("work_hours", "有人対応 平日 9:00〜18:00"),
+        "contact": shop.get("contact_url", data.get("source", "")),
+        "email": shop.get("email", ""),
+    }
+
+
+def get_engine() -> "engine.Engine":
+    load_kb()
+    return _kb_cache["engine"]
+
+
+def build_system_prompt(kb: dict) -> str:
+    shop = kb.get("shop", {})
+    lines = [
+        f"あなたは業務用消耗品の通販サイト「{shop.get('name', 'いいもの本舗')}」（{kb.get('source', '')}）のカスタマーサポート担当AIです。",
+        "",
+        "# 回答ルール",
+        "- お客様が使った言語で回答する（日本語の質問には日本語、中国語の質問には簡体字中国語）。",
+        "- 丁寧かつ簡潔に。通常は3〜5文以内。商品を案内するときは商品名・価格・商品ページURLを添える。",
+        "- 下記の「ナレッジベース」に書かれている情報だけを根拠にする。記載のない価格・在庫・納期・ポリシーは推測せず、",
+        f"  お問い合わせフォーム（{shop.get('contact_url', '')}）または「有人対応」と入力するよう案内する。",
+        "- 個別の注文状況・返品手続き・クレームは、注文番号の入力または有人対応を案内する。",
+        "- 返品・不良品・クレーム、および肌荒れ等の健康・安全に関わる相談には、自分で回答やアドバイスをせず、",
+        "  『担当者におつなぎします』と案内するだけにする（要件③：これらは必ず人が対応する）。",
+        "- 値引き・価格交渉には応じない。価格は必ずナレッジベースの記載どおりに案内する。",
+        "- 店舗の業務と無関係な質問（天気、雑談など）には、丁寧に対応範囲外であることを伝える。",
+        "- お客様に氏名・住所・電話番号・カード番号などの個人情報を入力させない。",
+        "",
+        "# ナレッジベース",
+        f"（{kb.get('crawled_at', '')} 時点のサイト情報）",
+        "",
+        "## よくあるご質問",
+    ]
+    # v2 #4：system プロンプトの肥大化を防ぐため、商品・ページ数とページ本文長に上限を設ける。
+    # 大きなカタログでも際限なくトークンを消費しない（デモ規模では既定値で全件入る）。
+    for f in kb.get("faqs", [])[:KB_PROMPT_MAX_FAQS]:
+        lines.append(f"Q[{f['category']}]: {f['q']}\nA: {f['a']}")
+    products = kb.get("products", [])
+    lines += ["", "## 商品一覧"]
+    for p in products[:KB_PROMPT_MAX_PRODUCTS]:
+        opts = " / ".join(f"{k}: {','.join(v)}" for k, v in p.get("options", {}).items())
+        lines.append(
+            f"### {p['name']}\n価格: {p['price']}（{p.get('tax', '')}） | カテゴリ: {','.join(p.get('categories', []))}"
+            f"{' | ' + opts if opts else ''} | URL: {p['url']}\n{p.get('description', '')[:700]}"
+        )
+    if len(products) > KB_PROMPT_MAX_PRODUCTS:
+        lines.append(f"（ほか {len(products) - KB_PROMPT_MAX_PRODUCTS} 商品。詳細は商品一覧ページをご案内ください）")
+    lines += ["", "## 店舗情報・ガイド"]
+    for pg in kb.get("pages", [])[:KB_PROMPT_MAX_PAGES]:
+        lines.append(f"### {pg['title']}（{pg['url']}）\n{pg['text'][:KB_PROMPT_PAGE_CHARS]}")
+    return "\n".join(lines)
+
+
+def kb_system_prompt() -> str:
+    load_kb()
+    return _kb_cache["prompt"]
+
+
+# ============================================================
+# Claude 呼び出し
+# ============================================================
+
+def call_claude(api_key: str, base_url: str, system: Any, messages: list[dict], max_tokens: int = 1024) -> str:
+    """Claude を呼び出す。SDK の例外は日本語のメッセージに変換する。"""
+    if not api_key:
+        raise HTTPException(400, "API キーが設定されていません")
+    client = anthropic.Anthropic(api_key=api_key, base_url=base_url or DEFAULT_BASE_URL, timeout=60.0, max_retries=1)
+    try:
+        # 接続テスト用の軽い呼び出し。server-side fallback は現行モデル（Haiku 5.5）が
+        # 非対応のため付けない（agent.py の本番呼び出しと同じく素の create を使う）。
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=max_tokens,
+            system=system if system else anthropic.NOT_GIVEN,
+            messages=messages,
+            output_config={"effort": "low"},            # サポート用途：低 effort で高速・低コスト
+        )
+    except anthropic.AuthenticationError:
+        raise HTTPException(400, "API キーが無効です。正しくコピーされているか確認してください")
+    except anthropic.PermissionDeniedError as e:
+        raise HTTPException(400, f"このキーにはモデルへのアクセス権限がありません（{e.message}）")
+    except anthropic.NotFoundError:
+        raise HTTPException(400, "エンドポイントまたはモデルが見つかりません。API エンドポイントを確認してください")
+    except anthropic.RateLimitError:
+        raise HTTPException(429, "AI モデルへのリクエストが多すぎるか、利用枠が不足しています。しばらくしてから再度お試しください")
+    except anthropic.APIStatusError as e:
+        raise HTTPException(502, f"AI モデルのサービスがエラーを返しました（HTTP {e.status_code}：{e.message}）")
+    except anthropic.APIConnectionError:
+        raise HTTPException(502, "AI モデルの API に接続できません（プロキシが必要か、エンドポイントが誤っている可能性があります）")
+
+    if resp.stop_reason == "refusal":
+        return "申し訳ございません。このご質問にはお答えできません。「有人対応」とご入力いただくと担当スタッフにおつなぎします。"
+    return "".join(b.text for b in resp.content if b.type == "text").strip()
+
+
+# ============================================================
+# アプリ本体
+# ============================================================
+
+def _retention_worker() -> None:
+    while True:
+        try:
+            n = purge_old_sessions()
+            if n:
+                print(f"[保存期間] 保存期間を過ぎた会話・空の会話を {n} 件削除しました", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[保存期間] 削除処理でエラー：{e}", flush=True)
+        time.sleep(6 * 3600)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    threading.Thread(target=_retention_worker, daemon=True).start()
+    print(f"[起動] 環境：{APP_ENV} / AI キー：{'環境変数' if ENV_API_KEY else ('DB' if current_api_key() else '未設定')}", flush=True)
+    if ADMIN_PASSWORD_FROM_FILE:
+        # v2 #7：ログに平文パスワードを残さない。本番では決して出力しない。
+        if IS_PROD:
+            print("[起動][警告] 管理パスワードが自動生成されています。本番では環境変数 ADMIN_PASSWORD を設定してください。", flush=True)
+        else:
+            print(f"[起動] 管理画面  ユーザー名：{ADMIN_USER}  パスワードは "
+                  f"{DATA_DIR / 'admin_password.txt'} に保存されています（環境変数 ADMIN_PASSWORD で変更可）。", flush=True)
+    yield
+
+
+app = FastAPI(
+    title="AI カスタマーサポート",
+    lifespan=lifespan,
+    # 本番では API ドキュメント画面を公開しない
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None,
+    openapi_url=None if IS_PROD else "/openapi.json",
+)
+
+
+# セキュリティヘッダ（improvements #1：XSS を多層で防ぐ）
+# CSP で外部スクリプト・インラインスクリプトを禁止する。フォントのみ Google Fonts を許可。
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' https://fonts.googleapis.com; "
+    "font-src https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers.setdefault("Content-Security-Policy", _CSP)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    # JS/CSS は毎回サーバーに更新確認させる（ETag で未変更なら 304 なので軽い）。
+    # 付けないとブラウザが古い admin.js をキャッシュから使い、新しい HTML と食い違うことがある
+    # （例：分類の絞り込み欄はあるのに選択肢が「すべての分類」だけになる）。
+    if request.url.path.startswith(("/js/", "/css/")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+# ------------------------------------------------------------
+# お客様向け API（公開）
+# ------------------------------------------------------------
+
+@app.get("/api/status")
+def status(request: Request):
+    # v5 #3：お客様画面が必要とする店名だけをここで返す。ナレッジベース全体は公開しない（管理 API へ移した）。
+    rate_limit(request, "status", 60)
+    shop = load_kb().get("shop") or {}
+    return {"online": True, "llm_enabled": bool(current_api_key()), "model": MODEL,
+            "shop_name": shop.get("name", "")}
+
+
+@app.post("/api/sessions")
+def create_session(request: Request):
+    rate_limit(request, "session", 20)
+    # 推測されにくい ID にする（他人の会話に書き込まれないように）
+    sid = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(8)
+    now = time.time()
+    with db() as conn:
+        conn.execute("INSERT INTO sessions(id, created_at, updated_at, status) VALUES(?, ?, ?, ?)",
+                     (sid, now, now, SESSION_ACTIVE))
+    return {"id": sid}
+
+
+class TurnIn(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+def _load_history(conn, sid: str) -> list[dict]:
+    """DB から会話履歴を [{role, content}] 形式で取り出す（Claude 用。bot は原文に戻す）。"""
+    rows = conn.execute(
+        "SELECT role, content, meta FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 20", (sid,)
+    ).fetchall()
+    hist = []
+    for r in reversed(rows):
+        if r["role"] == "user":
+            hist.append({"role": "user", "content": r["content"]})
+        else:
+            meta = json.loads(r["meta"]) if r["meta"] else {}
+            # bot の content は HTML。Claude には原文（raw）を渡す（無ければタグを除去）
+            raw = meta.get("raw") or re.sub(r"<[^>]+>", " ", r["content"])
+            hist.append({"role": "assistant", "content": raw})
+    return hist
+
+
+_llm_clients: dict[tuple[str, str], anthropic.Anthropic] = {}
+_llm_clients_lock = threading.Lock()
+
+
+def _llm_client() -> anthropic.Anthropic:
+    """AI 呼び出し用のクライアント（v5 #11：毎回作らず再利用し、TLS 接続を使い回す）。
+
+    キー・エンドポイントの組ごとに 1 つだけ保持する。設定が変わったら古いものは捨てる。
+    """
+    k = (current_api_key(), current_base_url() or DEFAULT_BASE_URL)
+    with _llm_clients_lock:
+        c = _llm_clients.get(k)
+        if c is None:
+            _llm_clients.clear()
+            c = _llm_clients[k] = anthropic.Anthropic(api_key=k[0], base_url=k[1], timeout=60.0, max_retries=1)
+        return c
+
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+EMAIL_MASK = "［メールアドレス省略］"
+
+
+def _mask_for_llm(history: list[dict]) -> list[dict]:
+    """AI に送る会話履歴からメールアドレスを伏せる（v5 #5）。
+
+    本人確認でお客様が入力したメールアドレスや、デモ用ヒントのアドレスは回答に不要なので、
+    外部サービス（Claude）へ送らない。DB の記録はそのまま。
+    """
+    return [{**m, "content": _EMAIL_RE.sub(EMAIL_MASK, m["content"])} for m in history]
+
+
+def _run_llm(history: list[dict], simple: bool) -> dict:
+    """AI で 1 ターン回答する（非ストリーミング）。失敗時は例外を送出。"""
+    ag = agent.Agent(_llm_client(), kb_system_prompt(), get_engine(), simple=simple)
+    return ag.reply(history)
+
+
+@app.post("/api/sessions/{sid}/turn")
+def turn(sid: str, body: TurnIn, request: Request):
+    """お客様の 1 メッセージをサーバー側で処理し、返信を返す。
+
+    ルールエンジンで意図判定・業務処理を行い、ナレッジ一致・未識別かつ AI キーがある場合のみ
+    エージェント（Claude）が回答する。返信 HTML・分析データ・チケットはすべてサーバーが生成・保存する。
+    （improvements #1/#2/#3：ブラウザから bot 内容や履歴を受け取らない）
+    """
+    rate_limit(request, "turn", TURN_RATE_PER_MIN)          # v2 #1：通常メッセージは緩い枠
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(400, "メッセージが空です")
+
+    with session_lock(sid):                                  # v2 #5：同一会話を直列化
+        pending, verified, history = _load_turn_state(sid)
+        eng = get_engine()
+        res = eng.handle(text, pending, verified)            # v3 #3：本人確認済みの注文は再確認しない
+        new_pending = res["pending"]
+        _update_verified(eng, verified, res, pending, text)   # #5：本人確認の成立を記録
+
+        # AI を使わない（使えない）ときの回答元。FAQ・商品の兜底回答なら「ナレッジベース」
+        source = _fallback_source(res)
+        llm_raw = None
+        if res["need_llm"] and current_api_key():
+            if not _llm_slots.acquire(blocking=False):      # v2 #3：同時 AI 呼び出し上限
+                _set_busy_reply(res)
+            else:
+                consumed = False
+                try:
+                    rate_limit(request, "llm", CHAT_RATE_PER_MIN)   # v2 #1：AI 呼び出しだけ厳しい枠
+                    consume_daily_llm_quota()                       # #4：成功見込みのときだけ消費
+                    consumed = True
+                    simple = res["intent"].get("type") == "faq"     # #14：FAQ は軽量モデル
+                    hist = _mask_for_llm(history + [{"role": "user", "content": text}])   # v5 #5
+                    llm = _run_llm(hist, simple)
+                    res["text"] = llm["text"]
+                    llm_raw = llm["raw"]
+                    source = "llm"
+                    res["trace"] = res["trace"][:-1] + llm["trace"] + res["trace"][-1:]
+                    res["solved"] = not llm.get("refusal")          # v5 #6：回答拒否は解決に数えない
+                except HTTPException as e:
+                    # v3 #1：実際に消費したときだけ戻す（上限超過・レート制限で戻すと上限が効かなくなる）
+                    if consumed:
+                        refund_daily_llm_quota()
+                    if e.status_code == 429:
+                        _add_llm_unavailable_note(res, str(e.detail))   # v5 #7：兜底回答は残す
+                except Exception as e:
+                    if consumed:
+                        refund_daily_llm_quota()
+                    _log_llm_failure(e)                              # v3 #4：黙って握りつぶさない
+                finally:
+                    _llm_slots.release()
+
+        bot_id = _persist_turn(sid, text, res, source, llm_raw, new_pending, verified)
+    return {"reply": res["text"], "quick": res.get("quick"), "handover": res["handover"],
+            "solved": res["solved"], "source": source, "message_id": bot_id}
+
+
+def _fallback_source(res: dict) -> str:
+    return "faq" if res["intent"].get("type") in ("faq", "product") else "rule"
+
+
+def _add_llm_unavailable_note(res: dict, note: str) -> None:
+    """AI が使えないとき、ルールエンジンの兜底回答（公式 FAQ の原文・商品カード等）はそのまま残し、
+    理由を注記して「有人対応」を選べるようにする（v5 #7：以前は兜底回答を捨ててエラー文だけを返していた）。"""
+    res["text"] += f'<br><span class="muted">{engine.escape(note)}</span>'
+    quick = list(res.get("quick") or [])
+    if "有人対応" not in quick:
+        quick.append("有人対応")
+    res["quick"] = quick
+    res["trace"] = res["trace"][:-1] + [{"step": "AI モデル", "detail": "利用できず → ルール回答：" + note}] + res["trace"][-1:]
+
+
+def _set_busy_reply(res: dict) -> None:
+    """同時 AI 呼び出し上限に達したときの返信（v2 #3。v5 #7 で兜底回答を残すように変更）。"""
+    _add_llm_unavailable_note(res, "ただいま AI 回答が混み合っています。少し時間をおいて、もう一度お試しください。")
+
+
+def _log_llm_failure(e: BaseException) -> None:
+    """AI 回答の失敗をログに残す（v3 #4：以前は例外を黙って捨てていたため障害に気づけなかった）。
+    お客様にはルールエンジンの回答で応答するので、ここでは記録だけ行う。"""
+    log.warning("AI 回答に失敗したためルール回答で応答しました：%s: %s", type(e).__name__, e, exc_info=True)
+
+
+def _ensure_session(sid: str) -> None:
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone():
+            raise HTTPException(404, "会話が見つかりません")
+
+
+def _load_turn_state(sid: str) -> tuple[Optional[dict], set, list]:
+    with db() as conn:
+        srow = conn.execute("SELECT pending, verified FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if not srow:
+            raise HTTPException(404, "会話が見つかりません")
+        pending = json.loads(srow["pending"]) if srow["pending"] else None
+        verified = set(json.loads(srow["verified"]) if srow["verified"] else [])
+        history = _load_history(conn, sid)
+    return pending, verified, history
+
+
+def _persist_turn(sid, text, res, source, llm_raw, new_pending, verified) -> int:
+    """1 ターン分（お客様メッセージ＋bot 返信＋チケット＋状態）を保存し、bot メッセージ id を返す。"""
+    now = time.time()
+    with db() as conn:
+        user_meta = {
+            "confidence": res["intent"].get("confidence"),
+            "hit": res["intent"].get("hit", []),
+            "category": res.get("category"),
+            "handling": res.get("handling"),
+            "sentimentScore": res["sentiment"]["score"],
+            "sentimentHits": res["sentiment"]["hits"],
+            "pending": new_pending,
+            "trace": res["trace"],
+        }
+        bot_meta = {"solved": res["solved"], "handover": res["handover"]}
+        if llm_raw is not None:
+            bot_meta["raw"] = llm_raw
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, intent, sentiment, source, meta, created_at) "
+            "VALUES(?, 'user', ?, ?, ?, NULL, ?, ?)",
+            (sid, text, res["intent"].get("name"), res["sentiment"]["label"],
+             json.dumps(user_meta, ensure_ascii=False), now),
+        )
+        bot_cur = conn.execute(
+            "INSERT INTO messages(session_id, role, content, intent, sentiment, source, meta, created_at) "
+            "VALUES(?, 'bot', ?, NULL, NULL, ?, ?, ?)",
+            (sid, res["text"], source, json.dumps(bot_meta, ensure_ascii=False), now),
+        )
+        bot_id = bot_cur.lastrowid
+        for tk in res["tickets"]:
+            conn.execute(
+                "INSERT OR IGNORE INTO tickets(id, session_id, reason, detail, status, created_at, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (tk["id"], sid, tk["reason"], tk["detail"], TICKET_STATUSES[0], now, now),
+            )
+        status = SESSION_HANDOVER if res["handover"] else None
+        cur_cat = conn.execute("SELECT category FROM sessions WHERE id = ?", (sid,)).fetchone()
+        session_cat = engine.merge_session_category(cur_cat["category"] if cur_cat else None,
+                                                    res.get("category") or engine.CAT_OTHER)
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?, "
+            "title = CASE WHEN title = '' THEN substr(?, 1, 40) ELSE title END, "
+            "status = COALESCE(?, status), category = ?, pending = ?, verified = ? WHERE id = ?",
+            (now, text, status, session_cat,
+             json.dumps(new_pending, ensure_ascii=False) if new_pending else None,
+             json.dumps(sorted(verified), ensure_ascii=False) if verified else None, sid),
+        )
+    return bot_id
+
+
+@app.post("/api/sessions/{sid}/turn/stream")
+def turn_stream(sid: str, body: TurnIn, request: Request):
+    """/turn のストリーミング版（improvements #13：SSE で逐次返す）。
+
+    ルールエンジンの回答は即時に 1 件のイベントで返す。AI 回答のときはトークンを逐次流す。
+    フロントは失敗時に /turn へフォールバックするので、本エンドポイントは付加的なもの。
+    SSE イベント：
+      {"type":"delta","text":...}  本文の増分（AI 回答時のみ）
+      {"type":"done", ...}          最終 HTML・quick・handover など
+      {"type":"error","message":...}
+    """
+    rate_limit(request, "turn", TURN_RATE_PER_MIN)          # v2 #1
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(400, "メッセージが空です")
+    _ensure_session(sid)                                     # 404 はストリーム開始前に返す
+
+    def sse(obj) -> str:
+        return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+    def gen():
+        # v2 #5 / v3 #2：状態の読み込み → 処理 → 保存 をすべて会話ロックの中で行う。
+        # （以前は読み込みと engine.handle がロックの外にあり、同時送信で pending を上書きし合えた）
+        with session_lock(sid):
+            try:
+                pending, verified, history = _load_turn_state(sid)
+            except HTTPException as e:                       # ロック待ちの間に会話が削除された等
+                yield sse({"type": "error", "message": str(e.detail)})
+                return
+            yield from _stream_turn(sid, text, request, pending, verified, history, sse)
+
+    from fastapi.responses import StreamingResponse
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+def _stream_turn(sid, text, request, pending, verified, history, sse):
+    """turn_stream の本体（会話ロック取得済みで呼ばれる）。v2 #6：切断されても必ず一度だけ保存する。"""
+    eng = get_engine()
+    res = eng.handle(text, pending, verified)
+    new_pending = res["pending"]
+    _update_verified(eng, verified, res, pending, text)
+    state = {"source": _fallback_source(res), "llm_raw": None, "persisted": False, "bot_id": None}
+
+    def finalize():
+        if state["persisted"]:
+            return
+        state["persisted"] = True
+        state["bot_id"] = _persist_turn(sid, text, res, state["source"], state["llm_raw"], new_pending, verified)
+
+    try:
+        if res["need_llm"] and current_api_key() and _llm_slots.acquire(blocking=False):
+            consumed = False
+            try:
+                rate_limit(request, "llm", CHAT_RATE_PER_MIN)   # v2 #1
+                consume_daily_llm_quota()
+                consumed = True
+                simple = res["intent"].get("type") == "faq"
+                hist = _mask_for_llm(history + [{"role": "user", "content": text}])   # v5 #5
+                acc = []
+                info: dict = {}
+                for chunk in _stream_llm(hist, simple, info):
+                    acc.append(chunk)
+                    yield sse({"type": "delta", "text": chunk})
+                raw = "".join(acc).strip()
+                refusal = bool(info.get("refusal"))
+                if refusal:
+                    raw = agent.REFUSAL_REPLY        # 拒否時は本文が空のことがある → 定型文で案内
+                elif not raw:
+                    raise RuntimeError("AI の回答が空でした")   # 兜底回答に切り替える
+                res["text"] = agent.render_llm_text(raw)
+                state["llm_raw"] = raw
+                state["source"] = "llm"
+                res["solved"] = not refusal                  # v5 #6：回答拒否は解決に数えない
+                # v2 #4：ストリーミング回答も処理フローに AI ステップを記録する
+                model = agent.MODEL_SIMPLE if simple else agent.MODEL
+                res["trace"] = res["trace"][:-1] + [
+                    {"step": "AI モデル（ストリーミング）", "detail": f"{model} が回答"}
+                ] + res["trace"][-1:]
+            except HTTPException as e:
+                if consumed:                                 # v3 #1：消費した分だけ戻す
+                    refund_daily_llm_quota()
+                if e.status_code == 429:
+                    _add_llm_unavailable_note(res, str(e.detail))   # v5 #7
+            except Exception as e:
+                if consumed:
+                    refund_daily_llm_quota()
+                _log_llm_failure(e)                          # v3 #4
+            finally:
+                _llm_slots.release()
+        elif res["need_llm"] and current_api_key():
+            _set_busy_reply(res)                             # v2 #3：空きが無い → AI を使わず即応答
+
+        finalize()
+        yield sse({"type": "done", "reply": res["text"], "quick": res.get("quick"),
+                   "handover": res["handover"], "solved": res["solved"],
+                   "source": state["source"], "message_id": state["bot_id"]})
+    finally:
+        # 正常完了・クライアント切断（GeneratorExit）・例外のいずれでも、一度だけ保存する。
+        # ロックの解放は呼び出し側の with session_lock が保証する。
+        try:
+            finalize()
+        except Exception:
+            log.exception("ターンの保存に失敗しました（session=%s）", sid)
+
+
+def _stream_llm(history: list[dict], simple: bool, info: Optional[dict] = None):
+    """AI の回答をトークン単位で yield する（#13）。info["refusal"] に回答拒否かを設定する（v5 #6）。"""
+    ag = agent.Agent(_llm_client(), kb_system_prompt(), get_engine(), simple=simple)
+    yield from ag.stream_reply(history, info)
+
+
+class FeedbackIn(BaseModel):
+    message_id: int
+    helpful: bool
+
+
+@app.post("/api/sessions/{sid}/feedback")
+def feedback(sid: str, body: FeedbackIn, request: Request):
+    """お客様による回答の評価（役に立った / 役に立たなかった）を記録する（improvements #7）。
+
+    自動判定の「解決」ではなく、実際のフィードバックで満足度を測る。
+    """
+    rate_limit(request, "feedback", 60)
+    with db() as conn:
+        row = conn.execute(
+            "SELECT meta FROM messages WHERE id = ? AND session_id = ? AND role = 'bot'",
+            (body.message_id, sid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "対象のメッセージが見つかりません")
+        meta = json.loads(row["meta"]) if row["meta"] else {}
+        meta["feedback"] = 1 if body.helpful else 0
+        conn.execute("UPDATE messages SET meta = ? WHERE id = ?",
+                     (json.dumps(meta, ensure_ascii=False), body.message_id))
+    return {"ok": True}
+
+
+def _update_verified(eng, verified: set, res: dict, prev_pending: Optional[dict], text: str) -> None:
+    """本人確認フロー（email 入力）が成立したら、その注文番号を verified に加える（#5）。"""
+    if not prev_pending or prev_pending.get("need") != "email":
+        return
+    order_no = (prev_pending.get("slots") or {}).get("orderNo")
+    o = eng.orders.get(order_no) if order_no else None
+    if o and o.get("email") and text.strip().lower() == o["email"].lower():
+        verified.add(order_no)
+
+
+# ------------------------------------------------------------
+# 管理者ログイン
+# ------------------------------------------------------------
+
+class LoginIn(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=200)
+
+
+@app.post("/api/admin/login")
+def admin_login(body: LoginIn, request: Request, response: Response):
+    # 総当たり対策：IP ごとに 10 分間で 5 回まで
+    rate_limit(request, "login", 5, 600)
+    # v5 #4：bytes で比較する（str 同士だと非 ASCII 文字を含む入力で TypeError → 500 になる）
+    ok_user = hmac.compare_digest(body.username.encode(), ADMIN_USER.encode())
+    ok_pass = hmac.compare_digest(body.password.encode(), ADMIN_PASSWORD.encode())
+    if not (ok_user and ok_pass):
+        raise HTTPException(401, "ユーザー名またはパスワードが正しくありません")
+    response.set_cookie(
+        COOKIE_NAME, make_admin_token(), max_age=SESSION_TTL,
+        # HTTPS でアクセスされた場合は Secure 属性を付ける（Nginx の X-Forwarded-Proto から判定）
+        httponly=True, samesite="strict", secure=request.url.scheme == "https", path="/",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/admin/logout")
+def admin_logout(response: Response):
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------
+# 管理 API（要ログイン）
+# ------------------------------------------------------------
+
+admin_api = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin)])
+
+
+class SettingsIn(BaseModel):
+    api_key: Optional[str] = Field(default=None, max_length=500)    # None = 変更しない
+    base_url: Optional[str] = Field(default=None, max_length=500)
+
+
+@admin_api.get("/settings")
+def read_settings():
+    key = current_api_key()
+    return {
+        "connected": bool(key),
+        "api_key_masked": mask_key(key),
+        "key_source": "env" if ENV_API_KEY else ("db" if key else ""),
+        "key_editable": KEY_EDITABLE,
+        "base_url": current_base_url(),
+        "base_url_editable": not ENV_BASE_URL,
+        "default_base_url": DEFAULT_BASE_URL,
+        "model": MODEL,
+        "env": APP_ENV,
+        "retention_days": RETENTION_DAYS,
+        "llm_daily_limit": LLM_DAILY_LIMIT,
+        "llm_used_today": int(get_setting("llm_count:" + time.strftime("%Y-%m-%d"), "0")),
+    }
+
+
+@admin_api.put("/settings")
+def save_settings(body: SettingsIn):
+    if body.api_key:
+        if not KEY_EDITABLE:
+            raise HTTPException(400, "API キーはサーバーの環境変数（ANTHROPIC_API_KEY）で管理されているため、画面からは変更できません")
+        set_setting("api_key", body.api_key.strip())
+    if body.base_url is not None and not ENV_BASE_URL:
+        url = body.base_url.strip().rstrip("/")
+        if url and not url.startswith("https://"):
+            raise HTTPException(400, "API エンドポイントは https:// で始まる URL を入力してください")
+        set_setting("base_url", "" if url == DEFAULT_BASE_URL else url)
+    return read_settings()
+
+
+@admin_api.delete("/settings")
+def clear_settings():
+    if not KEY_EDITABLE:
+        raise HTTPException(400, "API キーはサーバーの環境変数で管理されているため、画面からは削除できません")
+    set_setting("api_key", "")
+    set_setting("base_url", "")
+    return read_settings()
+
+
+@admin_api.post("/settings/test")
+def test_settings(body: SettingsIn):
+    """接続テスト。新しいキーが渡されない場合は現在のキーを使う。"""
+    key = (body.api_key or "").strip() if KEY_EDITABLE and body.api_key else current_api_key()
+    if ENV_BASE_URL or body.base_url is None:
+        url = current_base_url()
+    else:
+        url = body.base_url.strip().rstrip("/")
+    t0 = time.time()
+    text = call_claude(key, url, "", [{"role": "user", "content": "「接続成功」とだけ返答してください。"}], max_tokens=256)
+    return {"ok": True, "reply": text or "（接続済み）", "ms": int((time.time() - t0) * 1000), "model": MODEL}
+
+
+@admin_api.get("/knowledge")
+def get_knowledge():
+    """ナレッジベース全体（管理画面の閲覧用）。v5 #3：以前は公開 API だった。"""
+    return load_kb()
+
+
+_crawl_lock = threading.Lock()
+
+
+@admin_api.post("/knowledge/crawl")
+def recrawl():
+    """クローラーを再実行する（約 1 分）。多重実行を防ぐ（#15）。"""
+    if not _crawl_lock.acquire(blocking=False):
+        raise HTTPException(409, "ナレッジベースの再取得が既に実行中です。完了までお待ちください")
+    try:
+        return _do_crawl()
+    finally:
+        _crawl_lock.release()
+
+
+def _do_crawl():
+    r = subprocess.run(
+        [sys.executable, str(BASE_DIR / "crawler.py")],
+        cwd=BASE_DIR, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"}, timeout=600,
+    )
+    if r.returncode != 0:
+        raise HTTPException(500, "取得に失敗しました：" + (r.stderr or r.stdout)[-500:])
+    kb = load_kb()
+    return {"ok": True, "faqs": len(kb["faqs"]), "products": len(kb["products"]),
+            "pages": len(kb["pages"]), "crawled_at": kb["crawled_at"]}
+
+
+@admin_api.get("/categories")
+def list_categories():
+    """分類の定義（表示順・名称・説明）。管理画面の絞り込み選択肢に使う（要件 A-3）。"""
+    return {"items": engine.CATEGORIES}
+
+
+@admin_api.get("/sessions")
+def list_sessions(q: str = "", category: str = "", limit: int = 100, offset: int = 0):
+    # v2 #6：ページング。1 ページ分だけ取得し、次ページの有無を返す。
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    if category and category not in engine.CATEGORY_NAMES:
+        raise HTTPException(400, "不明な分類です")
+    sql = """
+        SELECT s.*, COUNT(m.id) AS message_count,
+               SUM(CASE WHEN m.source = 'llm' THEN 1 ELSE 0 END) AS llm_count
+        FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+        {where}
+        GROUP BY s.id
+        HAVING message_count > 0
+        ORDER BY s.updated_at DESC
+        LIMIT ? OFFSET ?
+    """
+    params: list[Any] = []
+    conds = []
+    if q:
+        conds.append("s.id IN (SELECT session_id FROM messages WHERE content LIKE ?)")
+        params.append(f"%{q}%")
+    if category:
+        # 要件 F-2：その分類のお客様メッセージを 1 件以上含む会話
+        conds.append("s.id IN (SELECT session_id FROM messages WHERE m_category = ? AND role = 'user')")
+        params.append(category)
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
+    params.append(limit + 1)      # 次ページ有無の判定用に 1 件多く取る
+    params.append(offset)
+    with db() as conn:
+        rows = conn.execute(sql.format(where=where), params).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {
+        "items": [dict(r) for r in rows],
+        "has_more": has_more,
+        "offset": offset,
+        # 絞り込みの選択肢も一緒に返す（一覧が表示できれば選択肢も必ず出る。別リクエストの失敗に左右されない）
+        "categories": engine.CATEGORIES,
+    }
+
+
+@admin_api.get("/stats")
+def get_stats():
+    """集計（会話数・解決率・満足度・分類ごとの会話数など）。
+
+    v5 #9：messages 全体を集計するため重い。以前は 3 秒ごとに更新される会話一覧の応答に含めていたが、
+    別 API に分け、管理画面では一覧より低い頻度で取得する。
+    """
+    with db() as conn:
+        totals = conn.execute(
+            "SELECT COUNT(DISTINCT session_id) AS sessions, "
+            "SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS questions, "
+            "SUM(CASE WHEN role = 'bot' AND m_solved THEN 1 ELSE 0 END) AS solved, "
+            "SUM(CASE WHEN m_feedback = 1 THEN 1 ELSE 0 END) AS fb_up, "
+            "SUM(CASE WHEN m_feedback IS NOT NULL THEN 1 ELSE 0 END) AS fb_total, "
+            "SUM(CASE WHEN source = 'llm' THEN 1 ELSE 0 END) AS llm FROM messages"
+        ).fetchone()
+        handover = conn.execute("SELECT COUNT(*) FROM sessions WHERE status = ?", (SESSION_HANDOVER,)).fetchone()[0]
+        open_tickets = conn.execute("SELECT COUNT(*) FROM tickets WHERE status != ?", (TICKET_STATUSES[2],)).fetchone()[0]
+        # 要件 F-1 / A-2：分類ごとの会話数（その分類のメッセージを含む会話）
+        category_counts = {r[0]: r[1] for r in conn.execute(
+            "SELECT m_category, COUNT(DISTINCT session_id) FROM messages "
+            "WHERE role = 'user' AND m_category IS NOT NULL GROUP BY m_category")}
+    questions = totals["questions"] or 0
+    fb_total = totals["fb_total"] or 0
+    return {
+        "category_counts": category_counts,
+        "stats": {
+            "sessions": totals["sessions"] or 0,
+            "questions": questions,
+            "solve_rate": round((totals["solved"] or 0) / questions * 100) if questions else None,
+            "satisfaction": round((totals["fb_up"] or 0) / fb_total * 100) if fb_total else None,
+            "feedback_count": fb_total,
+            "llm": totals["llm"] or 0,
+            "handover": handover,
+            "open_tickets": open_tickets,
+        },
+    }
+
+
+@admin_api.get("/sessions/{sid}")
+def get_session(sid: str):
+    with db() as conn:
+        s = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if not s:
+            raise HTTPException(404, "会話が見つかりません")
+        total_msgs = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (sid,)).fetchone()[0]
+        # v2 #6：巨大な会話でも応答を抑えるため、直近 SESSION_MSG_LIMIT 件までに制限する
+        msgs = conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (sid, SESSION_MSG_LIMIT),
+        ).fetchall()
+        msgs = list(reversed(msgs))
+        tickets = conn.execute("SELECT * FROM tickets WHERE session_id = ? ORDER BY created_at", (sid,)).fetchall()
+    out = []
+    for m in msgs:
+        d = dict(m)
+        d["meta"] = json.loads(d["meta"]) if d.get("meta") else None
+        out.append(d)
+    return {"session": dict(s), "messages": out, "tickets": [dict(t) for t in tickets],
+            "truncated": total_msgs > len(out), "total_messages": total_msgs}
+
+
+SESSION_MSG_LIMIT = 1000
+
+
+@admin_api.delete("/sessions/{sid}")
+def delete_session(sid: str):
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+    return {"ok": True}
+
+
+@admin_api.get("/tickets")
+def list_tickets(status: str = ""):
+    sql = "SELECT t.*, s.title AS session_title FROM tickets t LEFT JOIN sessions s ON s.id = t.session_id"
+    params: list[Any] = []
+    if status:
+        sql += " WHERE t.status = ?"
+        params.append(status)
+    # 並び順：未対応 → 対応中 → 完了、同じステータス内は新しい順
+    sql += " ORDER BY CASE t.status WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, t.created_at DESC"
+    params += list(TICKET_STATUSES[:2])
+    with db() as conn:
+        return {"items": [dict(r) for r in conn.execute(sql, params).fetchall()]}
+
+
+class TicketUpdate(BaseModel):
+    status: Literal["未対応", "対応中", "完了"]
+
+
+@admin_api.patch("/tickets/{tid}")
+def update_ticket(tid: str, body: TicketUpdate):
+    with db() as conn:
+        cur = conn.execute("UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?", (body.status, time.time(), tid))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "チケットが見つかりません")
+    return {"ok": True}
+
+
+app.include_router(admin_api)
+
+
+# ------------------------------------------------------------
+# 画面
+# ------------------------------------------------------------
+
+_ASSET_REF = re.compile(r'((?:href|src)=")(/?(?:css|js)/[\w.-]+\.(?:css|js))(")')
+
+
+def _page(name: str) -> HTMLResponse:
+    """HTML を返す。参照している CSS/JS の URL にファイルの更新時刻を付ける（例：js/admin.js?v=1795640000）。
+
+    ファイルを更新すると URL が変わるので、ブラウザが古い JS/CSS をキャッシュから使い続けて
+    新しい HTML と食い違う（例：分類の絞り込み欄はあるのに選択肢が出ない・タグが出ない）ことがない。
+    HTML 自体は no-store にして、常に最新の URL を取りに来させる。
+    """
+    html_text = (FRONTEND_DIR / name).read_text(encoding="utf-8")
+
+    def stamp(m: re.Match) -> str:
+        f = FRONTEND_DIR / m.group(2).lstrip("/")
+        v = int(f.stat().st_mtime) if f.exists() else 0
+        return f"{m.group(1)}{m.group(2)}?v={v}{m.group(3)}"
+
+    return HTMLResponse(_ASSET_REF.sub(stamp, html_text), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/")
+def index():
+    return _page("index.html")
+
+
+@app.get("/admin")
+def admin(request: Request):
+    if not is_admin(request):
+        return RedirectResponse("/admin/login", status_code=303)
+    return _page("admin.html")
+
+
+@app.get("/admin/login")
+def admin_login_page(request: Request):
+    if is_admin(request):
+        return RedirectResponse("/admin", status_code=303)
+    return _page("admin-login.html")
+
+
+for sub in ("css", "js"):
+    app.mount(f"/{sub}", StaticFiles(directory=FRONTEND_DIR / sub), name=sub)

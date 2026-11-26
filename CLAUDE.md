@@ -1,0 +1,49 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+AI chat support demo for the EC site iimono.co.jp: FastAPI + SQLite backend, vanilla HTML/JS frontend (no framework, no build step, no linter). Docs and UI text are Japanese — keep new docs/UI text in Japanese. The bot answers in Japanese or Chinese; a conversation keeps the language of its first turn.
+
+## Commands (PowerShell, from `backend/`)
+
+```powershell
+# Run (..\start.bat does the same and creates .venv + installs requirements.txt on first run)
+.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+
+# Tests (first time: .venv\Scripts\python.exe -m pip install -r requirements-dev.txt)
+.venv\Scripts\python.exe -m pytest
+.venv\Scripts\python.exe -m pytest tests/test_engine.py
+.venv\Scripts\python.exe -m pytest tests/test_api.py::test_csp_header_present
+
+# Rebuild the knowledge base (data/knowledge.json) from iimono.co.jp; also triggerable from the admin UI
+.venv\Scripts\python.exe crawler.py
+```
+
+- Customer UI `http://localhost:8000`, admin `/admin` (user `admin`, password auto-generated into `backend/data/admin_password.txt`), Swagger `/docs` (hidden when `APP_ENV=production`).
+- Opening `index.html` via `file://` does not work — the frontend needs the backend.
+- Without `--reload`, a stale process on port 8000 keeps serving old code after `backend/*.py` edits.
+- Config is env vars only, optionally from `backend/.env` (real env vars win). API key precedence: `ANTHROPIC_API_KEY` env → key saved in DB via admin UI (development only). Full list in `docs/configuration.md`.
+
+## Architecture
+
+All conversation logic runs server-side; `js/app.js` is a thin client that posts a turn and renders server-generated HTML (prevents forged logs/tickets and stored XSS). It tries `POST /api/sessions/{id}/turn/stream` (SSE) and falls back to `/turn`.
+
+- `backend/main.py` — FastAPI app: API routes, admin auth (signed cookie), rate limiting, SQLite persistence (`data/app.db`: `sessions`, `messages`, `tickets`, `settings`), security headers/CSP, retention cleanup, startup migration of old data, and `build_system_prompt` (puts the whole knowledge base into the Claude system prompt for caching; no tools). Sends the last 10 messages as history (`_load_history`).
+- `backend/engine.py` — rule-based dialogue engine; works with no AI connected. Per message: sentiment → forced human handover for returns/defects/complaints and health topics (`COMPLAINT_WORDS` / `HEALTH_WORDS`; never sent to the LLM) → order-number extraction (only in order context) → multi-turn slot filling (`sessions.pending`) → intent detection vs. knowledge search → reply → classification → persistence. Every step is recorded as a "processing flow" shown in the admin monitor.
+- `backend/agent.py` — Claude calls (`MODEL` / `MODEL_SIMPLE`; `main.py` reads `agent.MODEL`). Output must go through `render_llm_text()` before display. If the LLM call fails, the turn falls back to the rule answer.
+- `backend/crawler.py` — builds `data/knowledge.json` (pages in `INFO_PAGES`), respects robots.txt.
+- Order data is dummy (`DEMO_ORDERS`, `Engine._lookup_order`); order lookup/refund require identity check (order number + email) and refunds an explicit confirmation step.
+
+### Tests
+
+`tests/test_api.py` sets env vars before importing `main`, with `ANTHROPIC_API_KEY=""` so only the rule path runs; the `client` fixture points `main.DB_PATH` at a tmp file and resets `main.limiter`. LLM paths are tested by monkeypatching `main.current_api_key` and `main._run_llm` — follow that pattern rather than calling the real API.
+
+## Extension conventions (from `docs/development.md`)
+
+- New intent: add `{id, name, keywords}` to `INTENTS` and a `_h_<id>` method in `engine.py` (`Engine._dispatch` calls it). Handlers return `{"ask": slot, "text": ...}` to request input next turn, `{"text": html, "solved": True}` when done, or `{"tickets": [self._make_ticket(...)]}`.
+- Synonyms: `_DEFAULT_SYNONYMS` in `engine.py`. Canned reply text / store info: `_h_*` handlers and `brand` in `engine.py`; welcome message and quick-question buttons: `welcome` in `js/app.js`; LLM answer rules: `build_system_prompt`.
+- Any user input placed into HTML must go through `engine.escape()` (server) / `escapeHtml` (frontend).
+- Admin APIs go on `admin_api` (`/api/admin/...`) — login is enforced automatically there. Public APIs must have `rate_limit` and input-size limits.
+- `docs/improvements*.md` and `docs/*-requirements.md` are change history / requirement specs — read the relevant one (and `docs/classification-and-rules.md`) before changing classification or human-handover behavior.
+
+`backend/data/` holds runtime data and secrets (`admin_password.txt`, `secret_key`, `app.db`); it is gitignored except `knowledge.json`. Deployment (Alibaba Cloud Tokyo: Ubuntu + Nginx + systemd) is in `docs/deployment.md` and `deploy/`.

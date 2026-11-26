@@ -1,0 +1,141 @@
+# デプロイと運用（Alibaba Cloud 東京リージョン）
+
+## 構成
+
+```
+お客様・管理者のブラウザ
+      │ HTTPS（443）
+      ▼
+Alibaba Cloud Simple Application Server（東京、Ubuntu 22.04、2 vCPU / 2 GB）
+  ├ Nginx：HTTPS（Let's Encrypt）、レート制限、セキュリティヘッダー
+  ├ uvicorn + FastAPI：systemd で常駐（127.0.0.1:8000、自動再起動）
+  ├ SQLite・ナレッジベース：/opt/ai-support/backend/data/
+  └ 毎日のバックアップ：/var/backups/ai-support/（任意で OSS にも保存）
+      │
+      ▼
+Claude API（api.anthropic.com）
+```
+
+### 東京リージョンを選ぶ理由
+| | 日本（東京） | 中国本土 |
+|---|---|---|
+| Claude API | 利用可能 | 利用不可 |
+| ICP 備案 | 不要 | 必要 |
+| 日本のお客様からの速度 | 速い | 遅い |
+
+## デプロイ用ファイル（`deploy/`）
+
+| ファイル | サーバー上の配置先 | 内容 |
+|---|---|---|
+| `setup.sh` | — | 構築スクリプト（パッケージ導入・配置・systemd・Nginx・HTTPS・バックアップ）。何度実行しても安全 |
+| `ai-support.service` | `/etc/systemd/system/` | systemd ユニット（専用ユーザーで実行、書き込みはデータディレクトリのみ） |
+| `nginx-ai-support.conf` | `/etc/nginx/sites-available/` | Nginx 設定（レート制限・タイムアウト・管理画面の IP 制限例） |
+| `ai-support.env.example` | `/etc/ai-support.env` | 環境変数のテンプレート（→ [configuration.md](configuration.md)） |
+| `backup.sh` | cron（毎日 3:00） | SQLite のバックアップ（14 日分保持、任意で OSS へ） |
+
+## 初回デプロイ
+
+### 1. サーバーを購入する
+1. Alibaba Cloud コンソール →「Simple Application Server」→ インスタンスを作成
+2. リージョン：**日本（東京）**
+3. イメージ：**Ubuntu 22.04**（または 24.04）を推奨。Alibaba Cloud Linux 3 / CentOS Stream 8・9 にも対応（`setup.sh` が自動判別）
+4. プラン：2 GB メモリを推奨。1 GB でもデモ・小規模利用は可能
+   - 通常時の使用量は約 400〜550 MB（OS と Alibaba Cloud のエージェントを含む）
+   - メモリ 2 GB 未満の場合、`setup.sh` が自動で 2 GB の swap を作成・有効化し、`vm.swappiness=10`、ログ容量の上限（100 MB）、アプリの OOM 優先度の引き下げを設定します
+   - インストール（dnf / apt）はメモリを多く使うため、swap が有効になっていることを確認してから実行してください（`free -h`）
+
+### 2. ファイアウォールを設定する
+| ポート | 許可元 | 用途 |
+|---|---|---|
+| 22 | **自分の IP のみ** | SSH |
+| 80 | すべて | HTTP（HTTPS へのリダイレクト、証明書の発行） |
+| 443 | すべて | HTTPS |
+
+8000 番ポートは開けません（アプリは 127.0.0.1 でのみ待ち受け）。
+
+### 3. ドメインを設定する
+Alibaba Cloud DNS などで A レコードを作成します：`support.example.com → サーバーの IP`
+
+### 4. コードをアップロードする
+推奨：プライベート Git リポジトリに push し、サーバーで `git clone`。
+WinSCP などでフォルダごとアップロードしても構いません。**次のものはアップロードしないでください**（`.gitignore` で除外済み）：
+- `backend/.venv/`
+- `backend/data/app.db`、`admin_password.txt`、`secret_key`（ローカルのテストデータ・秘密情報）
+- `backend/.env`
+
+`backend/data/knowledge.json` はアップロードして構いません（ない場合はサーバーで自動取得）。
+
+### 5. 構築スクリプトを実行する
+```bash
+cd ~/AICustomerService          # アップロードした場所
+sudo bash deploy/setup.sh support.example.com you@example.com
+```
+- 第 1 引数：ドメイン（省略すると HTTPS を設定せず、IP アドレスでの動作確認のみ）
+- 第 2 引数：Let's Encrypt の通知用メールアドレス
+
+画面に表示される**管理画面のパスワード**を控えてください（`/etc/ai-support.env` にも記載）。
+
+### 6. API キーを設定する
+```bash
+sudo nano /etc/ai-support.env          # ANTHROPIC_API_KEY=sk-ant-... を記入
+sudo systemctl restart ai-support
+```
+
+### 7. 動作を確認する
+- [ ] `https://support.example.com/` でチャットできる
+- [ ] `https://support.example.com/admin` でログイン画面が表示され、ログインできる
+- [ ] ログインせずに `https://support.example.com/api/admin/settings` を開くと 401 になる
+- [ ] 管理画面の「AI モデル設定」で「接続テスト」が成功する
+- [ ] `http://` でアクセスすると `https://` にリダイレクトされる
+
+### 8. 推奨設定
+- Simple Application Server の**自動スナップショット**を有効化
+- CloudMonitor で CPU・ディスク使用率・死活監視のアラートを設定
+- Anthropic Console で**月間の利用上限（Spend limit）**を設定
+- 管理画面を社内からのみ使う場合は、`deploy/nginx-ai-support.conf` の IP 制限のコメントを外して `setup.sh` を再実行
+
+## 運用
+
+| 作業 | 方法 |
+|---|---|
+| ログを見る | `sudo journalctl -u ai-support -f` |
+| 再起動 | `sudo systemctl restart ai-support` |
+| コードを更新する | `git pull` → `sudo bash deploy/setup.sh support.example.com you@example.com`（データと `/etc/ai-support.env` は保持） |
+| 設定を変える | `/etc/ai-support.env` を編集 → `sudo systemctl restart ai-support` |
+| パスワードを変える | `ADMIN_PASSWORD` を変更して再起動（既存のログインは無効化） |
+| ナレッジベースを更新する | 管理画面 →「ナレッジベース」→「公式サイトから再取得」 |
+| AI の利用状況を見る | 管理画面 →「AI モデル設定」の「本日の AI 回答数 / 上限」、Anthropic Console |
+| バックアップ | 毎日 3:00 に自動実行。ログは `/var/log/ai-support-backup.log` |
+
+### バックアップからの復元
+```bash
+sudo systemctl stop ai-support
+cd /opt/ai-support/backend/data
+sudo rm -f app.db-wal app.db-shm
+sudo sh -c 'gunzip -c /var/backups/ai-support/app-YYYYMMDD-HHMMSS.db.gz > app.db'
+sudo chown aisupport:aisupport app.db
+sudo systemctl start ai-support
+```
+
+## トラブルシューティング
+
+| 症状 | 確認すること |
+|---|---|
+| `apt-get: command not found` | 古い `setup.sh` を実行している。最新のプロジェクトを再アップロードする（現在の `setup.sh` は Alibaba Cloud Linux 3 などの dnf 系にも対応） |
+| インストール中に `Killed` と表示される | メモリ不足。2GB の swap を作成してから再実行（現在の `setup.sh` はメモリ 2GB 未満なら自動で作成） |
+| 「未対応の OS」「python3.11 が見つからない」 | Alibaba Cloud Linux 2 / CentOS 7 などの古い OS。コンソールの「システムの再初期化」で Ubuntu 22.04 に変更し、手元の PC で `ssh-keygen -R <IP>` を実行してから再度アップロード |
+| 502 Bad Gateway | アプリが起動しているか：`sudo systemctl status ai-support`、`sudo journalctl -u ai-support -n 50` |
+| AI が回答しない | 管理画面の「接続テスト」のエラー内容。`ANTHROPIC_API_KEY` の設定と再起動。本日の上限に達していないか |
+| 「リクエストが多すぎます」と表示される | レート制限。`CHAT_RATE_PER_MIN` / `LLM_DAILY_LIMIT` の値、Nginx の `limit_req_zone` |
+| ログインしてもログイン画面に戻る | ブラウザの Cookie が有効か。時刻のずれ（`timedatectl`） |
+| HTTPS 証明書の取得に失敗する | DNS の A レコードがサーバーの IP を指しているか、80 番ポートが開いているか |
+| ナレッジベースの再取得がタイムアウトする | Nginx の `proxy_read_timeout`（300 秒）、サーバーから iimono.co.jp に接続できるか |
+
+## 将来の拡張
+
+アクセスが増えた場合は次の構成に移行します。
+- Simple Application Server → ECS ＋ SLB（負荷分散）
+- SQLite → ApsaraDB RDS（MySQL / PostgreSQL）
+- レート制限 → Redis（ワーカーを複数にできるようにする）
+- API キー → KMS（Secrets Manager）
+- ログ → SLS（Log Service）
