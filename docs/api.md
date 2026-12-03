@@ -85,8 +85,33 @@
 | DELETE | `/api/admin/sessions/{id}` | 会話の削除（メッセージ・チケットを含む） |
 | GET | `/api/admin/tickets` | チケット一覧。`?status=未対応` などで絞り込み |
 | PATCH | `/api/admin/tickets/{id}` | ステータス変更。`{"status": "対応中"}`（未対応 / 対応中 / 完了） |
+| GET | `/api/admin/orders` | 注文一覧（新しい順）。`?q=`（注文番号・メールアドレス・商品名）、`?status=`、`?limit=`（最大 500）・`?offset=`。メールアドレスは伏せ字（`ta****@example.com`） |
+| GET | `/api/admin/orders/{注文番号}` | 注文の詳細（メールアドレス・明細・配送履歴） |
+| GET | `/api/admin/products` | 商品マスタ一覧 |
+| POST | `/api/admin/orders/import` | 商品・注文の取り込み（追加・更新）。下記参照 |
 
 API キーが環境変数で設定されている場合、または本番環境（`APP_ENV=production`）では、キーの保存・削除は `400` になります。
+
+### POST /api/admin/orders/import
+
+```json
+{
+  "products": [{"sku": "PVC-CL-M-1000", "name": "PVC手袋 透明 M 1000枚", "price": 4180, "url": "", "active": true}],
+  "orders": [{
+    "order_no": "100001", "email": "tanaka@example.com", "status": "発送済み",
+    "carrier": "ヤマト運輸", "tracking_no": "4567-8901-2345", "total": 4180,
+    "ordered_at": "2026-11-20T09:30:00+09:00",
+    "items": [{"sku": "PVC-CL-M-1000", "name": "PVC手袋 透明 M 1000枚", "unit_price": 4180, "qty": 1}],
+    "events": [{"at": "2026-11-20T09:30:00+09:00", "text": "ご注文受付"}]
+  }]
+}
+```
+
+- `order_no` は 6 桁の数字、`status` は 注文受付 / 発送準備中 / 発送済み / 配達完了 / キャンセル のいずれか、`items` は 1 件以上
+- 日時は ISO 8601（タイムゾーン無しは日本時間）または UNIX 秒。メールアドレスは小文字で保存
+- 同じ注文番号の注文は、明細・配送履歴ごと置き換え。明細の `sku` が商品マスタに無い場合は SKU なしで保存
+- 1 回に商品・注文それぞれ 500 件まで。1 件でも不正なら `422` を返し、何も保存しない
+- 応答：`{"ok": true, "products": 1, "inserted": 0, "updated": 1}`
 
 ### GET /api/admin/stats
 ```json

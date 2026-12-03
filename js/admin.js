@@ -1,5 +1,5 @@
 // ============================================================
-// 管理画面：リアルタイム監視（会話・メッセージ分析・処理フロー）／チケット／ナレッジベース／AI モデル設定
+// 管理画面：リアルタイム監視（会話・メッセージ分析・処理フロー）／チケット／注文／ナレッジベース／AI モデル設定
 // ============================================================
 
 (function () {
@@ -56,13 +56,67 @@
   function showTab(name) {
     activeTab = name;
     document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
-    for (const n of ["monitor", "tickets", "knowledge", "settings"]) $("#tab-" + n).hidden = n !== name;
+    for (const n of ["monitor", "tickets", "orders", "knowledge", "settings"]) $("#tab-" + n).hidden = n !== name;
     if (name === "monitor") refreshMonitor();
     if (name === "tickets") loadTickets();
+    if (name === "orders") loadOrders();
     if (name === "knowledge") loadKnowledge();
     if (name === "settings") loadSettings();
+    if (isMobile()) {
+      const t = document.querySelector(".tab.active");
+      if (t) t.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
   $("#llm-chip").onclick = () => showTab("settings");
+
+  // ---------- スマートフォン（860px 以下）：一覧 → 会話ログ → 分析シート ----------
+  // PC では body のクラスを付けても CSS が効かないため、レイアウト・動作は従来どおり。
+  // 画面の切り替えは履歴に積み、Android の戻るボタン・iOS のスワイプでも戻れるようにする（d = 積んだ深さ）。
+  const mobileMQ = window.matchMedia("(max-width: 860px)");
+  const isMobile = () => mobileMQ.matches;
+  const inDetail = () => document.body.classList.contains("m-detail");
+  let listScroll = 0;
+
+  function applyMobileView(view) {           // "list" | "detail" | "sheet"
+    const body = document.body;
+    if (view === "list" && inDetail()) {
+      body.classList.remove("m-detail");
+      $("#session-list").scrollTop = listScroll;      // 非表示にすると位置が失われるので戻す
+    } else if (view !== "list" && !inDetail()) {
+      listScroll = $("#session-list").scrollTop;
+      body.classList.add("m-detail");
+    }
+    body.classList.toggle("m-sheet", view === "sheet");
+  }
+  function pushView(view, d) {
+    applyMobileView(view);
+    history.pushState({ adminView: view, d }, "");
+  }
+  function backTo(depth) {                   // depth：戻った先の深さ（0 = 一覧, 1 = 会話ログ）
+    const cur = (history.state && history.state.d) || 0;
+    if (cur > depth) history.go(depth - cur);
+    else applyMobileView(depth ? "detail" : "list");
+  }
+  window.addEventListener("popstate", e => applyMobileView((e.state && e.state.adminView) || "list"));
+  mobileMQ.addEventListener("change", () => { if (!isMobile()) document.body.classList.remove("m-sheet"); });
+
+  // 会話を開く。スマートフォンでは会話ログ画面へ切り替え、最新メッセージまでスクロール
+  async function openSessionView(id) {
+    await openSession(id);
+    if (!isMobile()) return;
+    if (!inDetail()) pushView("detail", 1);
+    const box = $("#d-messages");
+    box.scrollTop = box.scrollHeight;
+  }
+  function openSheet() {
+    if (isMobile() && !document.body.classList.contains("m-sheet")) pushView("sheet", 2);
+  }
+  $("#d-back").onclick = () => backTo(0);
+  $("#a-close").onclick = () => backTo(1);
+  $("#sheet-backdrop").onclick = () => backTo(1);
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && document.body.classList.contains("m-sheet")) backTo(1);
+  });
 
   // ============================================================
   // リアルタイム監視
@@ -147,7 +201,7 @@
     document.querySelectorAll("#session-list li[data-id]").forEach(li => li.onclick = () => {
       $("#follow").checked = false;
       userPicked = false;
-      openSession(li.dataset.id);
+      openSessionView(li.dataset.id);
     });
     return data.items;
   }
@@ -191,6 +245,7 @@
     box.querySelectorAll(".msg.user").forEach(el => el.onclick = () => {
       userPicked = true;
       selectMessage(Number(el.dataset.mid));
+      openSheet();
     });
 
     // 既定では最新のお客様メッセージを分析表示
@@ -241,6 +296,7 @@
     $("#detail-empty").hidden = false;
     selectMessage(null);
     renderSessionTickets([]);
+    backTo(0);
     loadSessions();
     loadStats();
   };
@@ -249,7 +305,8 @@
     if (Date.now() - statsAt >= STATS_INTERVAL) loadStats();
     const items = await loadSessions();
     if (!items) return;
-    if ($("#follow").checked && items.length && items[0].id !== currentId) {
+    // スマートフォンで会話ログを見ている間は、新しい会話へ勝手に切り替えない
+    if ($("#follow").checked && items.length && items[0].id !== currentId && !(isMobile() && inDetail())) {
       await openSession(items[0].id);
     } else if (currentId) {
       await openSession(currentId, true);
@@ -289,12 +346,12 @@
     if (document.activeElement && document.activeElement.classList.contains("status-select")) return; // 変更操作中は更新しない
     $("#ticket-rows").innerHTML = data.items.length ? data.items.map(t => `
       <tr>
-        <td><b>${esc(t.id)}</b></td>
-        <td>${esc(t.reason)}</td>
-        <td>${esc(t.detail)}</td>
-        <td><a href="#" data-sid="${esc(t.session_id)}" class="goto">${esc(t.session_title || t.session_id)}</a></td>
-        <td class="muted">${fmt(t.created_at)}</td>
-        <td>
+        <td data-label="受付番号"><b>${esc(t.id)}</b></td>
+        <td data-label="種別">${esc(t.reason)}</td>
+        <td data-label="内容">${esc(t.detail)}</td>
+        <td data-label="会話"><a href="#" data-sid="${esc(t.session_id)}" class="goto">${esc(t.session_title || t.session_id)}</a></td>
+        <td data-label="作成日時" class="muted">${fmt(t.created_at)}</td>
+        <td data-label="ステータス">
           <select class="status-select st-${STATUSES.indexOf(t.status)}" data-tid="${esc(t.id)}">
             ${STATUSES.map(s => `<option ${s === t.status ? "selected" : ""}>${s}</option>`).join("")}
           </select>
@@ -312,9 +369,74 @@
       e.preventDefault();
       $("#follow").checked = false;
       showTab("monitor");
-      openSession(a.dataset.sid);
+      openSessionView(a.dataset.sid);
     });
   }
+
+  // ============================================================
+  // 注文（v6：DB の注文データ。一覧のメールアドレスはサーバー側で伏せ字）
+  // ============================================================
+  const yen = n => "¥" + Number(n || 0).toLocaleString("ja-JP");
+  let ordTimer = null;
+
+  async function loadOrders() {
+    const q = $("#ord-search").value.trim(), st = $("#ord-status").value;
+    let data;
+    try { data = await api("GET", "/api/admin/orders?q=" + encodeURIComponent(q) + "&status=" + encodeURIComponent(st)); }
+    catch (e) { $("#ord-rows").innerHTML = `<tr><td colspan="7" class="muted">${esc(e.message)}</td></tr>`; return; }
+    $("#ord-meta").textContent = `（${data.total} 件${data.total > data.items.length ? `、新しい順に ${data.items.length} 件を表示` : ""}）`;
+    $("#ord-rows").innerHTML = data.items.length ? data.items.map(o => `
+      <tr>
+        <td data-label="注文番号"><a href="#" class="ord-open" data-no="${esc(o.order_no)}"><b>${esc(o.order_no)}</b></a></td>
+        <td data-label="注文日時" class="muted">${fmt(o.ordered_at)}</td>
+        <td data-label="商品">${esc(o.product)}</td>
+        <td data-label="合計">${yen(o.total)}</td>
+        <td data-label="ステータス"><span class="badge">${esc(o.status)}</span></td>
+        <td data-label="配送" class="muted">${esc([o.carrier, o.tracking_no].filter(Boolean).join(" ") || "-")}</td>
+        <td data-label="メール" class="muted">${esc(o.email)}</td>
+      </tr>`).join("") : `<tr><td colspan="7" class="muted">注文はありません</td></tr>`;
+    document.querySelectorAll(".ord-open").forEach(a => a.onclick = e => { e.preventDefault(); openOrder(a.dataset.no); });
+  }
+
+  async function openOrder(no) {
+    let o;
+    try { o = await api("GET", "/api/admin/orders/" + encodeURIComponent(no)); } catch (e) { alert(e.message); return; }
+    const box = $("#ord-detail");
+    box.hidden = false;
+    box.innerHTML = `<h3>ご注文 ${esc(o.order_no)}</h3>
+      <div class="kv"><span>メールアドレス（本人確認用）</span><b>${esc(o.email)}</b></div>
+      <div class="kv"><span>ステータス</span><b>${esc(o.status)}</b></div>
+      <div class="kv"><span>注文日時</span><b>${fmt(o.ordered_at)}</b></div>
+      <div class="kv"><span>配送</span><b>${esc([o.carrier, o.tracking_no].filter(Boolean).join(" ") || "-")}</b></div>
+      <div class="kv"><span>合計</span><b>${yen(o.total)}</b></div>
+      <div class="table-scroll"><table class="ticket-table"><thead><tr><th>SKU</th><th>商品名</th><th>単価</th><th>数量</th><th>小計</th></tr></thead><tbody>
+        ${o.items.map(i => `<tr><td class="muted">${esc(i.sku || "-")}</td><td>${esc(i.name)}</td><td>${yen(i.unit_price)}</td><td>${esc(i.qty)}</td><td>${yen(i.unit_price * i.qty)}</td></tr>`).join("")}
+      </tbody></table></div>
+      <h3>配送履歴</h3>
+      <ul class="track">${o.events.map(ev => `<li>${fmt(ev.at)} ${esc(ev.text)}</li>`).join("") || `<li class="muted">なし</li>`}</ul>`;
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  $("#ord-search").oninput = () => { clearTimeout(ordTimer); ordTimer = setTimeout(loadOrders, 300); };
+  $("#ord-status").onchange = loadOrders;
+  $("#ord-import").onclick = () => $("#ord-file").click();
+  $("#ord-file").onchange = async () => {
+    const f = $("#ord-file").files[0];
+    $("#ord-file").value = "";
+    if (!f) return;
+    let body;
+    try { body = JSON.parse(await f.text()); }
+    catch (e) { alert("JSON として読み込めませんでした：" + e.message); return; }
+    if (Array.isArray(body)) body = { orders: body };
+    const n = (body.orders || []).length, p = (body.products || []).length;
+    if (!confirm(`注文 ${n} 件・商品 ${p} 件を取り込みますか？
+同じ注文番号の注文は、明細・配送履歴ごと置き換えます。`)) return;
+    try {
+      const r = await api("POST", "/api/admin/orders/import", body);
+      alert(`取り込みました：注文 追加 ${r.inserted} 件・更新 ${r.updated} 件、商品 ${r.products} 件`);
+    } catch (e) { alert("取り込みに失敗しました（何も保存していません）：" + e.message); }
+    loadOrders();
+  };
 
   // ============================================================
   // ナレッジベース
@@ -425,6 +547,7 @@
   };
 
   // ---------- 起動 ----------
+  if (history.state && history.state.adminView) history.replaceState(null, "");   // 再読み込み時は一覧から
   loadSettings().then(() => { result.hidden = true; });
   loadCategories().then(refreshMonitor);
 })();

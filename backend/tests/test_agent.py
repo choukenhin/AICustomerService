@@ -90,7 +90,7 @@ def test_agent_reply_renders_and_sanitizes():
 def test_agent_reply_refusal():
     c = _Client(resp=_Resp("", stop_reason="refusal"))
     out = agent.Agent(c, "sys", None).reply([{"role": "user", "content": "x"}])
-    assert "担当スタッフ" in out["raw"]           # 拒否時は有人対応へ案内
+    assert "お問い合わせフォーム" in out["raw"]   # 拒否時はお問い合わせフォームを案内
 
 
 def test_trim_history_starts_with_user():

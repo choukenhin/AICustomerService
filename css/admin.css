@@ -6,7 +6,7 @@
 .tab-body[hidden] { display: none; }
 a.primary-link { background: var(--primary); border-color: var(--primary); color: #fff; }
 
-.admin-stats { grid-template-columns: repeat(6, 1fr); padding-top: 12px; }
+.admin-stats { grid-template-columns: repeat(7, minmax(0, 1fr)); padding-top: 12px; }
 .admin-stats div { background: var(--card); border: 1px solid var(--line); }
 
 /* リアルタイム監視：会話一覧 | 会話ログ | 分析 */
@@ -20,7 +20,6 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 .toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin: 2px 0; cursor: pointer; }
 .session-list { list-style: none; margin: 6px 0 0; padding: 0; overflow-y: auto; flex: 1; }
 .session-list li { padding: 9px 10px; border-radius: 8px; cursor: pointer; border-bottom: 1px solid var(--line); }
-.session-list li:hover { background: var(--bg); }
 .session-list li.active { background: var(--primary-soft); }
 .session-list .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .session-list .m { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -47,7 +46,6 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 #detail[hidden] { display: none; }
 #d-messages { padding: 12px 4px; }
 .msg.clickable { cursor: pointer; }
-.msg.clickable:hover .bubble { filter: brightness(1.08); }
 .msg.selected .bubble { outline: 3px solid color-mix(in srgb, var(--orange) 70%, transparent); outline-offset: 1px; }
 .meta-line { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .meta-line .senti { color: var(--red); }
@@ -93,11 +91,113 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
   .analysis { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); }
   .admin-stats { grid-template-columns: repeat(3, 1fr); }
 }
+
+/* 注文（v6） */
+#ord-search { flex: 1; min-width: 220px; width: auto; }
+#ord-status { width: auto; }
+#ord-detail h3 { margin: 14px 0 6px; }
+#ord-detail h3:first-child { margin-top: 0; }
+#ord-detail .ticket-table { margin-top: 8px; }
+
+/* マウスなど hover できる端末だけ（タッチ端末で hover 表示が残らないように） */
+@media (hover: hover) {
+  .session-list li:hover { background: var(--bg); }
+  .msg.clickable:hover .bubble { filter: brightness(1.08); }
+}
+
+/* ============================================================
+   スマートフォン・タブレット（860px 以下）
+   PC（861px 以上）のレイアウトはこの下のルールの影響を受けない。
+   ============================================================ */
+.m-only, .sheet-backdrop { display: none; }
+
 @media (max-width: 860px) {
-  .tabs, .tab-body { padding-left: 16px; padding-right: 16px; }
-  .monitor-grid, .kb-grid { grid-template-columns: 1fr; }
-  .analysis { grid-template-columns: 1fr; }
-  .admin-stats { grid-template-columns: repeat(2, 1fr); }
-  .list-block { max-height: 40vh; }
-  .detail-block { min-height: 60vh; }
+  .m-only { display: revert; }
+  .pc-only { display: none; }
+
+  /* 画面の高さ：ヘッダー・タブは固定し、各タブの中身だけをスクロール */
+  body.admin { height: 100vh; height: 100dvh; overflow: hidden; }
+  .tab-body { overflow-y: auto; padding-left: 12px; padding-right: 12px; }
+  .tab-body:not(#tab-monitor) > * { flex-shrink: 0; }   /* スクロール内で縮まないように */
+
+  /* タブ：折り返さず横スクロール */
+  .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-left: 12px; padding-right: 12px; flex: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { flex: none; white-space: nowrap; }
+
+  /* 集計：1 行の横スクロール */
+  .admin-stats {
+    grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: max-content;
+    overflow-x: auto; scrollbar-width: thin; flex: none; gap: 8px; padding-bottom: 2px;
+  }
+  .admin-stats div { padding: 6px 10px; min-width: 100px; }
+  .admin-stats b { font-size: 17px; line-height: 1.3; white-space: nowrap; }
+  .admin-stats span { font-size: 11px; white-space: nowrap; }
+
+  /* リアルタイム監視：一覧 → 会話ログ → 分析（シート）と 1 画面ずつ */
+  #tab-monitor { overflow: hidden; padding-bottom: 12px; }
+  .monitor-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .detail-block { display: none; }
+  body.m-detail .list-block { display: none; }
+  body.m-detail .detail-block { display: flex; }
+  .detail-head { align-items: center; }
+  .detail-head-text { flex: 1; min-width: 0; }
+  .detail-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #d-meta { font-size: 11px; word-break: break-all; }
+  .detail-head button { flex: none; white-space: nowrap; }
+  .back-btn { padding: 6px 10px; }
+  #d-messages .msg { max-width: 100%; }
+
+  .analysis { display: none; }
+  body.m-sheet .analysis {
+    display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    max-height: 78vh; max-height: 78dvh; overflow-y: auto; overscroll-behavior: contain;
+    padding: 0 12px 16px; background: var(--bg); border-radius: 16px 16px 0 0;
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, .25);
+  }
+  .sheet-head {
+    position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 2px 8px; background: var(--bg);
+  }
+  body.m-sheet .sheet-backdrop { display: block; position: fixed; inset: 0; z-index: 29; background: rgba(0, 0, 0, .35); }
+
+  .kb-grid { grid-template-columns: 1fr; }
+  .table-scroll { overflow-x: auto; }
+}
+
+/* 縦幅が狭い端末（スマートフォンの横向き）にも同じコンパクトなヘッダーを使う */
+@media (max-width: 600px), (max-width: 860px) and (max-height: 500px) {
+  /* ヘッダー：1 行に収める */
+  .topbar { flex-wrap: nowrap; padding: 8px 12px; gap: 8px; }
+  .logo { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .actions { flex-wrap: nowrap; gap: 6px; flex: none; }
+  .actions .lbl, #llm-text { display: none; }
+  .actions .btn, .actions button { padding: 6px 10px; }
+  .llm-chip .dot { margin-right: 0; }
+}
+
+/* スマートフォンの横向き：会話ログの表示領域を優先する */
+@media (max-width: 860px) and (max-height: 500px) {
+  .topbar { padding-top: 4px; padding-bottom: 4px; }
+  .tabs { padding-top: 4px; }
+  #tab-monitor .admin-stats, .hint { display: none; }
+}
+
+@media (max-width: 600px) {
+  .tabs { padding: 8px 10px 0; }
+  .tab-body { padding-left: 10px; padding-right: 10px; gap: 10px; }
+  .block { padding: 12px; }
+
+  /* iOS でフォーカス時にページが拡大されないよう 16px 以上 */
+  body.admin input, body.admin select { font-size: 16px; }
+  #ord-search { min-width: 0; flex-basis: 100%; }
+  #ord-status { flex: 1; }
+  .filter, .status-select { min-height: 36px; }
+
+  /* 一覧表はカード表示（各セルの前に列名） */
+  .rwd-cards, .rwd-cards tbody { display: block; }
+  .rwd-cards thead { display: none; }
+  .rwd-cards tr { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .rwd-cards td { display: flex; gap: 10px; padding: 3px 0; border: 0; overflow-wrap: anywhere; }
+  .rwd-cards td[data-label]::before { content: attr(data-label); flex: none; width: 6em; color: var(--muted); font-size: 12px; padding-top: 1px; }
 }

@@ -32,7 +32,9 @@ All conversation logic runs server-side; `js/app.js` is a thin client that posts
 - `backend/engine.py` — rule-based dialogue engine; works with no AI connected. Per message: sentiment → forced human handover for returns/defects/complaints and health topics (`COMPLAINT_WORDS` / `HEALTH_WORDS`; never sent to the LLM) → order-number extraction (only in order context) → multi-turn slot filling (`sessions.pending`) → intent detection vs. knowledge search → reply → classification → persistence. Every step is recorded as a "processing flow" shown in the admin monitor.
 - `backend/agent.py` — Claude calls (`MODEL` / `MODEL_SIMPLE`; `main.py` reads `agent.MODEL`). Output must go through `render_llm_text()` before display. If the LLM call fails, the turn falls back to the rule answer.
 - `backend/crawler.py` — builds `data/knowledge.json` (pages in `INFO_PAGES`), respects robots.txt.
-- Order data is dummy (`DEMO_ORDERS`, `Engine._lookup_order`); order lookup/refund require identity check (order number + email) and refunds an explicit confirmation step.
+- `backend/orders.py` — orders/products in SQLite (`orders`, `order_items`, `order_events`, `products`; created by `init_db`). `Engine` only gets an `OrderRepo` (`get(order_no)` → view dict): `SqliteOrderRepo` in `main.py` (reads the DB every call — the engine is cached), `MemoryOrderRepo(DEMO_ORDERS)` by default/in tests. Demo orders 100001–100004 are seeded once into an empty DB unless `SEED_DEMO_ORDERS=0` (default in production). Admin: `/api/admin/orders`, `/orders/{no}`, `/products`, `POST /orders/import`.
+- Order lookup requires identity check (order number + email; unknown order numbers get the same reply as wrong emails, max `MAX_EMAIL_TRIES`). Refunds are never processed in chat: `REFUND_WORDS` force a handover like complaints/health.
+- Handover = guidance to the お問い合わせフォーム only (`Engine._form_link`): no live human chat, no ticket number or email shown to the customer. Tickets are still created as an internal record for the admin UI. `docs/human-handover-requirements.md` (live handover) is not adopted.
 
 ### Tests
 

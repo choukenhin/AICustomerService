@@ -111,7 +111,7 @@
     }
   }
 
-  // bot 返信の最終状態を描画する（HTML・クイック返信・評価・有人対応）
+  // bot 返信の最終状態を描画する（HTML・クイック返信・評価）
   function finishBot(div, res) {
     const bubble = div.querySelector(".bubble");
     if (bubble) bubble.innerHTML = res.reply;    // サーバー生成の信頼できる HTML
@@ -128,7 +128,7 @@
       wrap.appendChild(q);
     }
     if (res.solved && res.message_id) addFeedback(div, res.message_id);
-    if (res.handover) $("#status").innerHTML = `<i class="dot orange"></i>担当スタッフにおつなぎしています`;
+    // v7：有人対応はお問い合わせフォームの案内だけなので、ヘッダーの状態（オンライン）は切り替えない
   }
 
   async function streamTurn(text, typing) {
@@ -230,8 +230,8 @@
   // デモ：管理画面の「自動デモ」から /?demo=1 で開く
   async function runDemo() {
     const script = ["こんにちは", "送料はいくらですか？", "食品に使える手袋はどれ？", "注文状況を確認したい",
-                    "100001", "tanaka@example.com", "返金したい", "100003", "suzuki@example.com", "品質不良",
-                    "申請する", "対応が遅すぎる！！！最悪", "有人対応をお願いします"];
+                    "100001", "tanaka@example.com", "注文 100003 を返金したい", "対応が遅すぎる！！！最悪",
+                    "有人対応をお願いします"];
     for (const s of script) {
       await new Promise(r => setTimeout(r, 900));
       await send(s);

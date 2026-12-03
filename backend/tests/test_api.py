@@ -407,10 +407,11 @@ def test_health_mid_flow_never_calls_llm(client, monkeypatch):
     r = _turn(client, sid, "手袋で肌荒れしました")
     assert r["handover"] is True
     sid2 = _new_session(client)
-    for t in ("返金したい", "100003", "suzuki@example.com", "品質不良"):
-        r = _turn(client, sid2, t)
-    assert r["handover"] is False and "よろしいですか" in r["reply"]   # 返金理由の「品質不良」は引き継がない
-    r = _turn(client, sid2, "商品でかぶれた")              # 確認待ち
+    _turn(client, sid2, "注文照会 100001")                 # メールアドレス待ち
+    r = _turn(client, sid2, "商品でかぶれた")
+    assert r["handover"] is True
+    sid3 = _new_session(client)
+    r = _turn(client, sid3, "返金したい")                   # v6：返金は即座に有人対応へ
     assert r["handover"] is True
     assert calls == []
 
@@ -459,7 +460,7 @@ def test_stream_history_masks_email_and_refusal_not_solved(client, monkeypatch):
     r = _stream(client, sid, "my mail is someone@example.com よくわからない質問")
     assert "someone@example.com" not in json.dumps(sent["h"], ensure_ascii=False)
     assert r["source"] == "llm"
-    assert "担当スタッフ" in r["reply"]                     # 空の本文ではなく定型文で案内
+    assert "お問い合わせフォーム" in r["reply"]              # 空の本文ではなく定型文で案内
     assert r["solved"] is False                             # #6：拒否は解決に数えない
 
 
@@ -534,3 +535,156 @@ def test_llm_client_reused(monkeypatch):
     key["v"] = "k2"                                         # キーを変えたら作り直す
     assert main._llm_client() is not a
     assert len(main._llm_clients) == 1
+
+
+# ---------- v6：注文は DB から読む ----------
+
+def _import(client, body):
+    return client.post("/api/admin/orders/import", json=body)
+
+
+_NEW_ORDER = {"order_no": "300001", "email": "Kato@Example.com", "status": "発送済み",
+              "carrier": "ヤマト運輸", "tracking_no": "9999-0000-1111", "total": 5000,
+              "ordered_at": "2026-11-26T10:00:00",
+              "items": [{"sku": "PVC-CL-M-1000", "name": "PVC手袋 透明 M 1000枚", "unit_price": 2500, "qty": 2}],
+              "events": [{"at": "2026-11-26T10:00:00", "text": "ご注文受付"},
+                         {"at": "2026-11-26T15:00:00", "text": "江東区倉庫より出荷"}]}
+
+
+def test_demo_orders_seeded_in_development(client):
+    with main.db() as conn:
+        nos = [r[0] for r in conn.execute("SELECT order_no FROM orders ORDER BY order_no")]
+        assert nos == main.orders.DEMO_ORDER_NOS
+        assert conn.execute("SELECT COUNT(*) FROM order_items WHERE order_no = '100004'").fetchone()[0] == 2
+
+
+def test_order_added_to_db_is_visible_without_restart(client):
+    sid = _new_session(client)
+    _turn(client, sid, "こんにちは")                         # エンジンを作らせておく（キャッシュ済み）
+    _login(client)
+    assert _import(client, {"orders": [_NEW_ORDER]}).json()["inserted"] == 1
+    r = _turn(client, sid, "注文照会 300001")
+    assert "メールアドレス" in r["reply"]
+    r = _turn(client, sid, "kato@example.com")               # 大文字小文字は区別しない
+    assert "PVC手袋 透明 M 1000枚 × 2" in r["reply"] and "¥5,000" in r["reply"]
+    r = _turn(client, sid, "配送状況 300001")                 # 本人確認済み → 再確認しない
+    assert "9999-0000-1111" in r["reply"] and "11/26 江東区倉庫より出荷" in r["reply"]
+
+
+def test_verified_after_order_no_correction(client):
+    sid = _new_session(client)
+    _turn(client, sid, "注文照会 999999")
+    _turn(client, sid, "100001")                             # 注文番号を訂正
+    assert "PVC手袋" in _turn(client, sid, "tanaka@example.com")["reply"]
+    with main.db() as conn:
+        v = conn.execute("SELECT verified FROM sessions WHERE id = ?", (sid,)).fetchone()[0]
+    assert json.loads(v) == ["100001"]
+
+
+def test_refund_creates_handover_ticket(client):
+    sid = _new_session(client)
+    r = _turn(client, sid, "注文100003を返金してほしい")
+    assert r["handover"] is True and "担当者" in r["reply"]
+    _login(client)
+    t = [t for t in client.get("/api/admin/tickets").json()["items"] if t["session_id"] == sid]
+    assert [x["reason"] for x in t] == ["返金申請"]
+    assert "100003" in t[0]["detail"]
+
+
+def test_admin_order_api_requires_login(client):
+    for path in ("/api/admin/orders", "/api/admin/orders/100001", "/api/admin/products"):
+        assert client.get(path).status_code == 401, path
+    assert _import(client, {"orders": [_NEW_ORDER]}).status_code == 401
+
+
+def test_admin_order_list_masks_email(client):
+    _login(client)
+    data = client.get("/api/admin/orders").json()
+    assert data["total"] == len(main.orders.DEMO_ORDERS)
+    row = next(o for o in data["items"] if o["order_no"] == "100001")
+    assert row["email"] == "ta****@example.com"
+    assert "tanaka@example.com" not in json.dumps(data)
+    multi = next(o for o in data["items"] if o["order_no"] == "100004")
+    assert multi["product"].endswith("他 1 点")
+    assert [o["order_no"] for o in client.get("/api/admin/orders?q=tanaka").json()["items"]] == ["100001"]
+    assert [o["order_no"] for o in client.get("/api/admin/orders?q=ゴミ袋").json()["items"]] == ["100004", "100003"]
+    assert client.get("/api/admin/orders?status=不明").status_code == 400
+    d = client.get("/api/admin/orders/100001").json()
+    assert d["email"] == "tanaka@example.com" and d["items"][0]["qty"] == 1 and len(d["events"]) == 4
+    assert client.get("/api/admin/orders/999999").status_code == 404
+    assert len(client.get("/api/admin/products").json()["items"]) == len(main.orders.DEMO_PRODUCTS)
+
+
+def test_import_updates_and_replaces_items(client):
+    _login(client)
+    upd = {**_NEW_ORDER, "order_no": "100001", "status": "配達完了",
+           "items": [{"name": "新商品", "unit_price": 100, "qty": 3}], "events": []}
+    r = _import(client, {"products": [{"sku": "NEW-1", "name": "新商品", "price": 100}], "orders": [upd]}).json()
+    assert r == {"ok": True, "products": 1, "inserted": 0, "updated": 1}
+    d = client.get("/api/admin/orders/100001").json()
+    assert d["status"] == "配達完了" and [i["name"] for i in d["items"]] == ["新商品"] and d["events"] == []
+    assert d["email"] == "kato@example.com"                  # 小文字で保存
+
+
+@pytest.mark.parametrize("bad", [
+    {"order_no": "12345"},                                   # 6 桁でない
+    {"status": "返金済み"},                                   # 不正なステータス
+    {"items": []},                                           # 明細なし
+    {"email": "no-at-mark"},                                 # メール形式
+    {"total": -1},
+    {"ordered_at": "昨日"},
+])
+def test_import_rejects_invalid_and_saves_nothing(client, bad):
+    _login(client)
+    ok = {**_NEW_ORDER, "order_no": "300002"}
+    r = _import(client, {"orders": [ok, {**_NEW_ORDER, **bad}]})
+    assert r.status_code == 422
+    assert client.get("/api/admin/orders/300002").status_code == 404   # 1 件目も保存しない
+
+
+def test_import_rejects_too_many(client):
+    _login(client)
+    many = [{**_NEW_ORDER, "order_no": f"{400000 + i}"} for i in range(main.ORDER_IMPORT_MAX + 1)]
+    assert _import(client, {"orders": many}).status_code == 422
+
+
+def test_init_db_drops_old_refund_pending(client):
+    sid = _new_session(client)
+    old = {"intent": "refund", "need": "confirm", "slots": {"orderNo": "100003"}, "lang": "ja"}
+    with main.db() as conn:
+        conn.execute("UPDATE sessions SET pending = ? WHERE id = ?", (json.dumps(old), sid))
+    main.init_db()
+    with main.db() as conn:
+        assert conn.execute("SELECT pending FROM sessions WHERE id = ?", (sid,)).fetchone()[0] is None
+    r = _turn(client, sid, "申請する")                       # 旧フローの「申請する」でもエラーにならない
+    assert r["handover"] is False and r["reply"]
+
+
+def test_demo_seed_runs_once(client):
+    with main.db() as conn:
+        conn.execute("DELETE FROM orders")
+    main.init_db()                                          # 管理者が消した注文は再投入しない
+    with main.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+
+
+def test_no_demo_seed_when_disabled(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "prod.db")
+    monkeypatch.setattr(main, "SEED_DEMO_ORDERS", False)    # 本番の既定
+    main.init_db()
+    with main.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+
+
+def test_wrong_then_correct_order_no_full_stack(client, monkeypatch):
+    # 実際の会話ログの再現：桁数違い → 正しい番号。AI キーがあっても AI に回さない
+    calls = []
+    _llm_spy(monkeypatch, calls)
+    sid = _new_session(client)
+    _turn(client, sid, "注文状況を確認したい")
+    r = _turn(client, sid, "1000001")
+    assert "7 桁" in r["reply"]
+    r = _turn(client, sid, "100001")
+    assert "メールアドレス" in r["reply"]
+    assert "PVC手袋" in _turn(client, sid, "tanaka@example.com")["reply"]
+    assert calls == []

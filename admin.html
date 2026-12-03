@@ -4,16 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>サポート管理画面</title>
+  <link rel="icon" type="image/png" href="/img/favicon-deer.png">
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/admin.css">
 </head>
-<body>
+<body class="admin">
   <header class="topbar">
-    <div class="logo">📋 AI カスタマーサポート · 管理画面</div>
+    <div class="logo">📋 <span class="pc-only">AI カスタマーサポート · </span>管理画面</div>
     <div class="actions">
       <button id="llm-chip" class="llm-chip" title="AI モデル設定"><i class="dot gray" id="llm-dot"></i><span id="llm-text">-</span></button>
-      <a class="btn primary-link" href="/?demo=1" target="_blank">▶ 自動デモ</a>
-      <a class="btn" href="/" target="_blank">お客様画面を開く ↗</a>
+      <a class="btn primary-link" href="/?demo=1" target="_blank" title="自動デモ" aria-label="自動デモ">▶<span class="lbl"> 自動デモ</span></a>
+      <a class="btn" href="/" target="_blank" title="お客様画面を開く" aria-label="お客様画面を開く"><span class="lbl">お客様画面を開く </span>↗</a>
       <button id="logout">ログアウト</button>
     </div>
   </header>
@@ -21,6 +22,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="monitor">リアルタイム監視</button>
     <button class="tab" data-tab="tickets">チケット <span class="tab-badge" id="tab-ticket-n" hidden></span></button>
+    <button class="tab" data-tab="orders">注文</button>
     <button class="tab" data-tab="knowledge">ナレッジベース</button>
     <button class="tab" data-tab="settings">AI モデル設定</button>
   </nav>
@@ -58,19 +60,24 @@
         <div id="detail-empty" class="muted center">← 左の一覧から会話を選択してください</div>
         <div id="detail" hidden>
           <div class="detail-head">
-            <div>
+            <button id="d-back" class="m-only back-btn" type="button" aria-label="会話一覧に戻る">← 一覧</button>
+            <div class="detail-head-text">
               <div class="detail-title" id="d-title"></div>
               <div class="muted" id="d-meta"></div>
             </div>
             <button id="d-delete" class="danger">会話を削除</button>
           </div>
-          <div class="muted hint">お客様のメッセージをクリックすると分析結果を表示します →</div>
+          <div class="muted hint"><span class="pc-only">お客様のメッセージをクリックすると分析結果を表示します →</span><span class="m-only">お客様のメッセージをタップすると分析結果を表示します</span></div>
           <div id="d-messages" class="messages"></div>
         </div>
       </div>
 
-      <!-- メッセージ分析 -->
-      <div class="analysis">
+      <!-- メッセージ分析（スマートフォンでは下から出るシート） -->
+      <div class="analysis" id="analysis">
+        <div class="sheet-head m-only">
+          <b>分析</b>
+          <button id="a-close" type="button" aria-label="分析を閉じる">閉じる ✕</button>
+        </div>
         <div class="block">
           <h3>メッセージ分析</h3>
           <div id="a-empty" class="muted">お客様のメッセージを選択してください</div>
@@ -97,6 +104,7 @@
         </div>
       </div>
     </div>
+    <div class="sheet-backdrop" id="sheet-backdrop"></div>
   </section>
 
   <!-- チケット -->
@@ -108,11 +116,39 @@
         <button class="filter" data-status="対応中">対応中</button>
         <button class="filter" data-status="完了">完了</button>
       </div>
-      <table class="ticket-table">
+      <table class="ticket-table rwd-cards">
         <thead><tr><th>受付番号</th><th>種別</th><th>内容</th><th>会話</th><th>作成日時</th><th>ステータス</th></tr></thead>
         <tbody id="ticket-rows"></tbody>
       </table>
     </div>
+  </section>
+
+  <!-- 注文（v6：DB の注文・商品） -->
+  <section id="tab-orders" class="tab-body" hidden>
+    <div class="block kb-head">
+      <div>
+        <div><b>注文データ</b> <span class="muted" id="ord-meta"></span></div>
+        <div class="muted">チャットの注文照会・配送状況はこのデータを参照します（お客様には本人確認後のみ表示）。</div>
+      </div>
+      <div class="ord-actions">
+        <input type="file" id="ord-file" accept=".json,application/json" hidden>
+        <button id="ord-import" class="primary">JSON を取り込む</button>
+      </div>
+    </div>
+    <div class="block">
+      <div class="ticket-filters">
+        <input id="ord-search" class="kb-search" type="search" autocomplete="off" spellcheck="false" placeholder="注文番号・メールアドレス・商品名で検索…">
+        <select id="ord-status" class="cat-filter">
+          <option value="">すべてのステータス</option>
+          <option>注文受付</option><option>発送準備中</option><option>発送済み</option><option>配達完了</option><option>キャンセル</option>
+        </select>
+      </div>
+      <table class="ticket-table rwd-cards">
+        <thead><tr><th>注文番号</th><th>注文日時</th><th>商品</th><th>合計</th><th>ステータス</th><th>配送</th><th>メール</th></tr></thead>
+        <tbody id="ord-rows"></tbody>
+      </table>
+    </div>
+    <div class="block" id="ord-detail" hidden></div>
   </section>
 
   <!-- ナレッジベース -->

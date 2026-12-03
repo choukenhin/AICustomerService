@@ -3,7 +3,7 @@ AI カスタマーサポート - バックエンド
 
 機能：
   1. お客様向け API（公開）：ステータス確認、AI 回答、会話ログの記録、ナレッジベース取得
-  2. 管理 API（要ログイン）：AI モデル設定、会話ログ閲覧、チケット管理、ナレッジベース再取得
+  2. 管理 API（要ログイン）：AI モデル設定、会話ログ閲覧、チケット管理、ナレッジベース再取得、注文・商品の閲覧と取り込み
   3. 不正利用対策：IP ごとのレート制限、入力サイズ制限、AI 呼び出しの 1 日あたり上限
   4. 会話ログの自動削除（保存期間を過ぎたもの）
   5. 画面の配信：お客様画面 /、管理画面 /admin
@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field
 
 import agent
 import engine
+import orders
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent
@@ -101,6 +102,10 @@ KB_PROMPT_MAX_FAQS = _env_int("KB_PROMPT_MAX_FAQS", 300)
 KB_PROMPT_MAX_PRODUCTS = _env_int("KB_PROMPT_MAX_PRODUCTS", 120)
 KB_PROMPT_MAX_PAGES = _env_int("KB_PROMPT_MAX_PAGES", 12)
 KB_PROMPT_PAGE_CHARS = _env_int("KB_PROMPT_PAGE_CHARS", 3500)
+
+# v6：デモ用の注文データ（orders.DEMO_ORDERS）を、注文が 1 件も無い DB に投入するか。
+# 既定は開発環境のみ投入（本番に架空の注文を混ぜない）。本番でデモをする場合だけ 1 にする。
+SEED_DEMO_ORDERS = os.environ.get("SEED_DEMO_ORDERS", "0" if IS_PROD else "1").strip().lower() in ("1", "true", "yes")
 
 SESSION_ACTIVE = "対応中"
 SESSION_HANDOVER = "有人対応へ転送"
@@ -207,6 +212,7 @@ def init_db() -> None:
     with db() as conn:
         conn.execute("PRAGMA journal_mode = WAL")   # 読み書きの同時実行に強くする
         conn.executescript(SCHEMA)
+        conn.executescript(orders.ORDERS_SCHEMA)        # v6：注文・商品（orders.py）
         for table, col, sql in COLUMN_MIGRATIONS:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -215,6 +221,11 @@ def init_db() -> None:
             for old, new in mapping.items():
                 conn.execute(f"UPDATE {table} SET {col} = ? WHERE {col} = ?", (new, old))
         conn.execute("UPDATE messages SET intent = 'FAQ・' || substr(intent, 5) WHERE intent LIKE 'FAQ·%'")
+        # v6：返金はチャットで手続きせず有人対応へ。旧バージョンの返金フローの途中だった会話は継続状態を破棄する
+        conn.execute("UPDATE sessions SET pending = NULL "
+                     "WHERE json_valid(pending) AND json_extract(pending, '$.intent') = 'refund'")
+        if SEED_DEMO_ORDERS and orders.seed_demo(conn):
+            log.info("デモ用の注文データを投入しました（%s）", " / ".join(orders.DEMO_ORDER_NOS))
         # v2 #8：集計（解決率・満足度）を速くするため、meta の値を仮想生成列にして索引を張る。
         # 全表スキャン＋JSON 抽出を避ける。古い SQLite で未対応なら黙って諦める。
         try:
@@ -409,7 +420,7 @@ def consume_daily_llm_quota() -> None:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         n = int(row["value"]) if row else 0
         if n >= LLM_DAILY_LIMIT:
-            raise HTTPException(429, "本日の AI 回答の上限に達しました。「有人対応」とご入力いただくか、お問い合わせフォームをご利用ください")
+            raise HTTPException(429, "本日の AI 回答の上限に達しました。お問い合わせフォームをご利用ください")
         conn.execute(
             "INSERT INTO settings(key, value) VALUES(?, '1') "
             "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
@@ -476,7 +487,8 @@ _kb_lock = threading.Lock()
 def _set_kb(mtime, data: dict) -> None:
     kb = engine.Knowledge({**data, "brand": _brand_from_kb(data)})
     _kb_cache.update(mtime=mtime, data=data, prompt=build_system_prompt(data),
-                     engine=engine.Engine(kb, demo_hints=not IS_PROD))   # v2 #2
+                     engine=engine.Engine(kb, orders.SqliteOrderRepo(db),     # v6：注文は DB から毎回読む
+                                          demo_hints=not IS_PROD))                # v2 #2
 
 
 def load_kb() -> dict:
@@ -537,10 +549,12 @@ def build_system_prompt(kb: dict) -> str:
         "- お客様が使った言語で回答する（日本語の質問には日本語、中国語の質問には簡体字中国語）。",
         "- 丁寧かつ簡潔に。通常は3〜5文以内。商品を案内するときは商品名・価格・商品ページURLを添える。",
         "- 下記の「ナレッジベース」に書かれている情報だけを根拠にする。記載のない価格・在庫・納期・ポリシーは推測せず、",
-        f"  お問い合わせフォーム（{shop.get('contact_url', '')}）または「有人対応」と入力するよう案内する。",
-        "- 個別の注文状況・返品手続き・クレームは、注文番号の入力または有人対応を案内する。",
-        "- 返品・不良品・クレーム、および肌荒れ等の健康・安全に関わる相談には、自分で回答やアドバイスをせず、",
-        "  『担当者におつなぎします』と案内するだけにする（要件③：これらは必ず人が対応する）。",
+        f"  お問い合わせフォーム（{shop.get('contact_url', '')}）を案内する。",
+        "- 担当者への連絡方法は、お問い合わせフォームだけを案内する。チャットで担当者につなぐ・受付番号を発行する・",
+        "  メールや電話で連絡する、といった案内はしない。",
+        "- 個別の注文状況・配送状況は、注文番号の入力を案内する。",
+        "- 返品・不良品・クレーム・返金、および肌荒れ等の健康・安全に関わる相談には、自分で回答やアドバイスをせず、",
+        "  お問い合わせフォームを案内するだけにする（要件③：これらは必ず人が対応する）。",
         "- 値引き・価格交渉には応じない。価格は必ずナレッジベースの記載どおりに案内する。",
         "- 店舗の業務と無関係な質問（天気、雑談など）には、丁寧に対応範囲外であることを伝える。",
         "- お客様に氏名・住所・電話番号・カード番号などの個人情報を入力させない。",
@@ -608,7 +622,7 @@ def call_claude(api_key: str, base_url: str, system: Any, messages: list[dict], 
         raise HTTPException(502, "AI モデルの API に接続できません（プロキシが必要か、エンドポイントが誤っている可能性があります）")
 
     if resp.stop_reason == "refusal":
-        return "申し訳ございません。このご質問にはお答えできません。「有人対応」とご入力いただくと担当スタッフにおつなぎします。"
+        return agent.REFUSAL_REPLY
     return "".join(b.text for b in resp.content if b.type == "text").strip()
 
 
@@ -1056,9 +1070,16 @@ def _update_verified(eng, verified: set, res: dict, prev_pending: Optional[dict]
     """本人確認フロー（email 入力）が成立したら、その注文番号を verified に加える（#5）。"""
     if not prev_pending or prev_pending.get("need") != "email":
         return
-    order_no = (prev_pending.get("slots") or {}).get("orderNo")
-    o = eng.orders.get(order_no) if order_no else None
-    if o and o.get("email") and text.strip().lower() == o["email"].lower():
+    # engine が今回のターンで参照した注文番号（メール入力待ちの間に訂正された場合も含む）
+    order_no = ((res.get("pending") or {}).get("slots") or {}).get("orderNo") \
+        or (prev_pending.get("slots") or {}).get("orderNo")
+    if not order_no:
+        return
+    try:
+        o = eng.orders.get(order_no)
+    except Exception:  # noqa: BLE001  読めなければ確認済みにしない（engine 側も「確認できません」と答えている）
+        return
+    if orders.email_matches(o, text):
         verified.add(order_no)
 
 
@@ -1341,6 +1362,91 @@ def update_ticket(tid: str, body: TicketUpdate):
     return {"ok": True}
 
 
+# ------------------------------------------------------------
+# 注文・商品（v6：orders.py）
+# ------------------------------------------------------------
+
+ORDER_IMPORT_MAX = 500
+
+
+@admin_api.get("/orders")
+def list_orders_api(q: str = "", status: str = "", limit: int = 100, offset: int = 0):
+    """注文一覧（新しい順）。メールアドレスは伏せ字。q：注文番号・メールアドレス・商品名の部分一致。"""
+    if status and status not in orders.ORDER_STATUSES:
+        raise HTTPException(400, "ステータスが正しくありません")
+    with db() as conn:
+        return orders.list_orders(conn, q.strip()[:100], status, max(1, min(limit, 500)), max(0, offset))
+
+
+@admin_api.get("/orders/{order_no}")
+def get_order_api(order_no: str):
+    with db() as conn:
+        o = orders.get_order_detail(conn, order_no)
+    if not o:
+        raise HTTPException(404, "注文が見つかりません")
+    return o
+
+
+@admin_api.get("/products")
+def list_products_api():
+    with db() as conn:
+        return {"items": orders.list_products(conn)}
+
+
+class OrderItemIn(BaseModel):
+    sku: Optional[str] = Field(default=None, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    unit_price: int = Field(ge=0, le=100_000_000)
+    qty: int = Field(gt=0, le=100_000)
+
+
+class OrderEventIn(BaseModel):
+    at: str | float = Field(description="ISO 8601（タイムゾーン無しは日本時間）または UNIX 秒")
+    text: str = Field(min_length=1, max_length=200)
+
+
+class OrderIn(BaseModel):
+    order_no: str = Field(pattern=r"^\d{6}$")
+    email: str = Field(min_length=3, max_length=254)
+    status: Literal["注文受付", "発送準備中", "発送済み", "配達完了", "キャンセル"]
+    carrier: str = Field(default="", max_length=100)
+    tracking_no: str = Field(default="", max_length=100)
+    total: int = Field(ge=0, le=1_000_000_000)
+    ordered_at: str | float
+    items: list[OrderItemIn] = Field(min_length=1, max_length=100)
+    events: list[OrderEventIn] = Field(default_factory=list, max_length=100)
+
+
+class ProductIn(BaseModel):
+    sku: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    price: int = Field(ge=0, le=100_000_000)
+    url: str = Field(default="", max_length=500)
+    active: bool = True
+
+
+class OrderImportIn(BaseModel):
+    products: list[ProductIn] = Field(default_factory=list, max_length=ORDER_IMPORT_MAX)
+    orders: list[OrderIn] = Field(default_factory=list, max_length=ORDER_IMPORT_MAX)
+
+
+@admin_api.post("/orders/import")
+def import_orders(body: OrderImportIn):
+    """商品・注文をまとめて追加・更新する（同じ注文番号は明細・配送履歴ごと置き換え）。
+
+    1 回の取り込みは 1 トランザクション。1 件でも不正なら何も保存しない。
+    """
+    try:
+        with db() as conn:
+            n_products = orders.upsert_products(conn, [p.model_dump() for p in body.products])
+            inserted, updated = orders.upsert_orders(conn, [o.model_dump() for o in body.orders])
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    except sqlite3.IntegrityError as e:
+        raise HTTPException(422, f"データが正しくありません：{e}") from None
+    return {"ok": True, "products": n_products, "inserted": inserted, "updated": updated}
+
+
 app.include_router(admin_api)
 
 
@@ -1387,5 +1493,5 @@ def admin_login_page(request: Request):
     return _page("admin-login.html")
 
 
-for sub in ("css", "js"):
+for sub in ("css", "js", "img"):
     app.mount(f"/{sub}", StaticFiles(directory=FRONTEND_DIR / sub), name=sub)

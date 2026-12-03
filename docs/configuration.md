@@ -19,7 +19,8 @@
 | `ADMIN_USER` | `admin` | 管理画面のユーザー名 |
 | `ADMIN_PASSWORD` | （自動生成） | 管理画面のパスワード。未設定の場合は `backend/data/admin_password.txt` に生成。変更すると既存のログインは無効になる |
 | `SECRET_KEY` | （自動生成） | ログイン Cookie の署名鍵。未設定の場合は `backend/data/secret_key` に生成 |
-| `RETENTION_DAYS` | `90` | 会話ログの保存日数。`0` で削除しない |
+| `RETENTION_DAYS` | `90` | 会話ログの保存日数。`0` で削除しない（注文データは対象外） |
+| `SEED_DEMO_ORDERS` | 開発 `1` / 本番 `0` | `1` のとき、注文が 1 件も無い DB にデモ用の注文（100001〜100004）を起動時に 1 回だけ投入する |
 | `LLM_DAILY_LIMIT` | `2000` | AI 回答の 1 日あたり上限（全体）。`0` で無制限 |
 | `CHAT_RATE_PER_MIN` | `10` | AI 呼び出しの IP ごと 1 分あたり上限 |
 | `TURN_RATE_PER_MIN` | `40` | 1 ターン全体（ルール回答含む）の IP ごと 1 分あたり上限 |

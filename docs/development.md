@@ -29,11 +29,12 @@ cd backend
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt   # 初回のみ（pytest・httpx）
 .venv\Scripts\python.exe -m pytest
 ```
-`tests/` に単体テスト（`engine.py` の意図・分類・本人確認・返金フロー、`agent.py` の無害化）と結合テスト（`TestClient` による `/turn`・評価・セキュリティ）があります。
+`tests/` に単体テスト（`engine.py` の意図・分類・本人確認・返金の有人対応、`orders.py` の注文データ、`agent.py` の無害化）と結合テスト（`TestClient` による `/turn`・評価・セキュリティ・注文の管理 API）があります。
 
 ## 動作確認のポイント
 
-- 管理画面の「▶ 自動デモ」で代表的な会話（FAQ・商品案内・注文照会・返金申請・返品クレーム・有人対応）を一通り実行できます
+- 管理画面の「▶ 自動デモ」で代表的な会話（FAQ・商品案内・注文照会・返金の有人対応・有人対応）を一通り実行できます
+- 開発環境では、デモ用の注文 100001〜100004（メールアドレスは注文照会時にヒント表示）が DB に入っています。管理画面の「注文」タブで確認できます
 - 管理画面の「リアルタイム監視」で、メッセージごとの意図・分類・信頼度・処理フローを確認できます
 - API の動作は http://localhost:8000/docs から試せます
 
@@ -49,13 +50,14 @@ cd backend
    - 処理が完了したら `{ "text": "返信HTML", "solved": True }` を返します
    - チケットを発行する場合は `{ "tickets": [self._make_ticket(種別, 内容)] }` を返します
 
-### 返品・不良・クレーム／健康相談の判定を調整する（要件③）
-`backend/engine.py` の `COMPLAINT_WORDS` / `HEALTH_WORDS` を編集します。これらは AI に答えさせず有人対応へ引き継ぎます。→ [classification-and-rules.md](classification-and-rules.md)
+### 返品・不良・クレーム／健康相談／返金の判定を調整する（要件③）
+`backend/engine.py` の `COMPLAINT_WORDS` / `HEALTH_WORDS` / `REFUND_WORDS` を編集します。これらは AI に答えさせず有人対応へ引き継ぎます。→ [classification-and-rules.md](classification-and-rules.md)
 
-### 実際の注文システムと連携する
-現在の注文データは `backend/engine.py` の `DEMO_ORDERS`（サーバー側のダミー）です。実運用では次のようにします。
-1. `Engine._lookup_order` を、店舗の注文システム（または EC-CUBE の API）から取得する実装に差し替える
-2. 本人確認（注文番号＋メールアドレス）は既に実装済み。実データの照合に合わせる
+### 注文データを入れる・外部の注文システムと連携する
+注文は DB（`orders` / `order_items` / `order_events` / `products`）から読みます（`backend/orders.py`）。
+- **データの投入**：管理画面「注文」タブの「JSON を取り込む」、または `POST /api/admin/orders/import`（形式は [api.md](api.md)）。同じ注文番号は明細・配送履歴ごと置き換えます。1 件でも不正なら何も保存しません
+- **engine との境界**：`Engine` は `get(注文番号)` を持つオブジェクト（`orders.OrderRepo`）だけを受け取ります。本番は `SqliteOrderRepo`（毎回 DB を読む）、テストは `MemoryOrderRepo`。店舗の注文システム（EC-CUBE の API 等）から直接読む場合は、同じ形の dict（`build_view` 参照）を返すクラスを作り、`main._set_kb` で渡します
+- **本人確認**：注文番号＋注文時のメールアドレス（大文字小文字・前後の空白は無視）。存在しない注文番号でも同じ応答にし、不一致は 3 回までです
 
 ### 取得するページを追加する
 `backend/crawler.py` の `INFO_PAGES` にパスを追加し、ナレッジベースを再取得します。

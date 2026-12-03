@@ -40,9 +40,6 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 }
 .logo { font-size: 17px; font-weight: 700; }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.mode-label { color: var(--muted); font-size: 13px; margin-right: 4px; }
-.mode-label b { color: var(--text); }
-.only-mobile { display: none; }
 
 /* お客様画面：中央に配置したチャットウィンドウ */
 body.front { align-items: center; padding: 16px; }
@@ -64,10 +61,8 @@ body.front .chat { width: 100%; max-width: 760px; flex: 1; }
 @media (max-width: 600px) {
   body.front { padding: 0; }
   body.front .chat { border-radius: 0; border: none; }
+  .login-card input { font-size: 16px; }   /* iOS でフォーカス時に拡大されないように */
 }
-
-/* レイアウト */
-.layout { flex: 1; display: grid; grid-template-columns: 1fr 360px; gap: 16px; padding: 16px 20px; min-height: 0; }
 
 /* チャット */
 .chat { display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 14px; min-height: 0; overflow: hidden; }
@@ -85,6 +80,7 @@ body.front .chat { width: 100%; max-width: 760px; flex: 1; }
   background: var(--primary); color: #fff; font-weight: 700; font-size: 14px;
 }
 .avatar.big { width: 40px; height: 40px; }
+.chat-logo { flex: none; height: 40px; width: auto; }
 .msg.user .avatar { background: #64748b; }
 .bubble-wrap { display: flex; flex-direction: column; min-width: 0; }
 .msg.user .bubble-wrap { align-items: flex-end; }
@@ -125,7 +121,6 @@ body.front .chat { width: 100%; max-width: 760px; flex: 1; }
 .composer input:focus { border-color: var(--primary); }
 
 /* 管理画面のパネル */
-.panel { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; }
 .block { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
 .block h3 { margin: 0 0 10px; font-size: 14px; }
 .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
@@ -185,11 +180,5 @@ a.btn:hover { border-color: var(--primary); }
 
 /* スマートフォン */
 @media (max-width: 860px) {
-  .layout { grid-template-columns: 1fr; padding: 12px 16px; }
-  .panel { display: none; }
-  body.panel-open .panel { display: flex; }
-  body.panel-open .chat { display: none; }
-  .only-mobile { display: inline-block; }
   .msg { max-width: 92%; }
-  .mode-label { display: none; }
 }

@@ -7,7 +7,7 @@
 
 | 画面 | 内容 |
 |---|---|
-| **お客様画面**（`/`） | チャットウィンドウのみ。日本語・中国語の質問に対応。FAQ 回答、商品案内、注文照会・返金申請（ダミーデータ）、有人対応への引き継ぎ |
+| **お客様画面**（`/`） | チャットウィンドウのみ。日本語・中国語の質問に対応。FAQ 回答、商品案内、注文照会・配送状況（DB の注文データ・本人確認つき）、返品・返金・健康相談などはお問い合わせフォームを案内 |
 | **管理画面**（`/admin`、要ログイン） | リアルタイム監視（会話ログ・メッセージごとの分析・処理フロー）、チケット管理、ナレッジベースの閲覧と再取得、AI モデル設定、自動デモ |
 
 - AI モデル未接続でもルールエンジンだけで動作します（公式 FAQ の原文・商品カードを表示）
@@ -32,7 +32,7 @@
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | システム構成、メッセージ処理の流れ、データモデル、ディレクトリ構成 |
 | [docs/classification-requirements.md](docs/classification-requirements.md) | 問い合わせ分類の要件定義（10 分類・判定ルール・管理画面の絞り込み） |
-| [docs/human-handover-requirements.md](docs/human-handover-requirements.md) | 有人対応への切り替え（AI → 担当者のリアルタイム対応）の要件定義（草案） |
+| [docs/human-handover-requirements.md](docs/human-handover-requirements.md) | 有人対応への切り替え（AI → 担当者のリアルタイム対応）の要件定義（**不採用**：v7 で引き継ぎはお問い合わせフォームのみと決定） |
 | [docs/knowledge-base.md](docs/knowledge-base.md) | ナレッジベースの取得（クローラー）、検索の仕組み、更新方法 |
 | [docs/api.md](docs/api.md) | API リファレンス（公開 API・管理 API） |
 | [docs/configuration.md](docs/configuration.md) | 環境変数・設定ファイル |
