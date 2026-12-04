@@ -26,6 +26,21 @@
 | `LLM_DAILY_LIMIT` | `2000` | AI 回答の 1 日あたり上限（全体）。`0` で無制限 |
 | `CHAT_RATE_PER_MIN` | `10` | AI 呼び出しの IP ごと 1 分あたり上限 |
 | `TURN_RATE_PER_MIN` | `40` | 1 ターン全体（ルール回答含む）の IP ごと 1 分あたり上限 |
+| `LLM_MAX_CONCURRENCY` | `16` | 同時に実行する AI 呼び出し（特にストリーミング）の上限。超えると「混み合っています」としてルールの回答を返す |
+| `KB_PROMPT_MAX_FAQS` | `300` | system プロンプトに入れる FAQ の上限件数（肥大化・費用の増加を防ぐ） |
+| `KB_PROMPT_MAX_PRODUCTS` | `120` | system プロンプトに入れる商品の上限件数 |
+| `KB_PROMPT_MAX_PAGES` | `12` | system プロンプトに入れる店舗情報ページの上限件数 |
+| `KB_PROMPT_PAGE_CHARS` | `3500` | 店舗情報ページ 1 件あたりの上限文字数 |
+| `LLM_PRICES_JSON` | （なし） | AI の単価（米ドル / 100 万トークン）の上書き・追加。JSON で `{"モデル ID": {"input": 0.1, "output": 0.5, "cache_write": 0.125, "cache_read": 0.01}}`。4 項目すべて必要。価格改定時や、中継サーバーの独自モデル名を使うときに設定する。既定の単価は `backend/llm_usage.py` の `PRICES` |
+| `SMTP_HOST` | （なし） | 有人対応の管理者メール通知に使う SMTP サーバー（例：`smtp.gmail.com`）。未設定なら通知しない（v13） |
+| `SMTP_PORT` | `587` | `587` = STARTTLS / `465` = SSL。阿里雲の ECS は 25 番を使えない |
+| `SMTP_USER` | （なし） | SMTP のアカウント（例：`notify@会社のドメイン`）。空なら認証しない（Google の SMTP リレーを IP で許可した場合） |
+| `SMTP_PASSWORD` | （なし） | SMTP のパスワード。Google Workspace ではアプリ パスワード（16 文字）。画面には表示しない |
+| `NOTIFY_EMAIL_FROM` | `SMTP_USER` | 通知メールの送信元アドレス |
+| `NOTIFY_EMAIL_TO` | （なし） | 通知先の初期値（カンマ・空白区切り）。管理画面の「メール通知」タブで保存すると画面の値が優先 |
+| `PUBLIC_BASE_URL` | （なし） | 通知メールに入れる管理画面のリンクの URL（例：`https://support.example.com`）。未設定ならリンクなし（受付番号のみ） |
+| `NOTIFY_INTERVAL_MINUTES` | `30` | 同じ会話から続けて有人対応になっても、この分数のあいだは 1 通だけ送る |
+| `NOTIFY_DAILY_LIMIT` | `100` | 有人対応の通知の 1 日あたり上限。`0` で無制限 |
 | `OSS_BUCKET` | （なし） | `deploy/backup.sh` が使用。設定するとバックアップを OSS にもアップロード（例：`oss://bucket/ai-support-backup`） |
 
 ## AI モデルの設定
@@ -39,6 +54,10 @@
 | 回答経路 | ツール無し。ナレッジベース全体を system プロンプトに同梱（`build_system_prompt`） | `agent.py` |
 
 API キーの優先順位：環境変数 `ANTHROPIC_API_KEY` → DB（開発環境で管理画面から保存したもの）。
+
+## 有人対応の管理者メール通知
+
+有人対応になったとき管理者にメールで知らせるには、`SMTP_HOST` などを設定して再起動し、管理画面の「メール通知」タブでテストメールを送ってから通知先を保存します。Google Workspace のアプリ パスワード・SMTP リレーを使う具体的な手順と、うまくいかないときの確認事項は [mail-notification.md](mail-notification.md) を参照してください。
 
 ## ローカル用 .env の例
 

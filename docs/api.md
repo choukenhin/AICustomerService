@@ -42,7 +42,7 @@
   "reply": "<div class=\"kb-q\">Q：送料はいくらですか？</div>…",  // サーバー生成の HTML
   "quick": ["有人対応"],        // クイック返信（任意）
   "handover": false,            // 有人対応へ転送したか
-  "solved": true,               // 解決扱いか（自動判定。AI の回答拒否は false）
+  "solved": true,               // 解決扱いか（自動判定。AI の回答拒否・文字数の上限で途中までの回答は false）
   "source": "faq",              // rule / faq / llm
   "message_id": 42              // bot メッセージ ID（評価に使う）
 }
@@ -50,6 +50,7 @@
 - 存在しない会話 ID の場合は `404`
 - 会話状態（マルチターンの継続・本人確認済み）はサーバーが会話 ID 単位で保持します
 - AI がレート制限・1 日の上限・同時実行数の上限で使えないときは、ルールエンジンの回答（公式 FAQ の原文・商品カード等）に理由を注記して返し、`quick` に「有人対応」を加えます
+- 有人対応になった場合（`handover: true`）、レスポンスは変わりません。SMTP が設定されていれば、サーバーが裏で管理者にメールを送ります（v13）
 
 ### POST /api/sessions/{id}/turn/stream（SSE）
 `/turn` と同じ処理を Server-Sent Events で返します。フロントはまずこちらを使い、失敗時に `/turn` へフォールバックします。
@@ -90,6 +91,10 @@
 | PUT | `/api/admin/settings` | 設定の保存。`{"api_key": "...", "base_url": "..."}`（省略した項目は変更しない） |
 | DELETE | `/api/admin/settings` | API キーと API エンドポイントの削除 |
 | POST | `/api/admin/settings/test` | 接続テスト。新しいキーを渡すとそのキーで、省略すると現在のキーでテスト |
+| GET | `/api/admin/notify` | 有人対応のメール通知の設定（SMTP の設定有無・送信元・オン／オフ・通知先・出どころ db / env・最近の送信 10 件）。パスワードは返さない |
+| PUT | `/api/admin/notify` | `{"enabled": true, "recipients": ["a@example.com"]}` を保存（最大 10 件。形式チェック・重複除去）。通知先が変わったら変更前の通知先にもお知らせを送る |
+| POST | `/api/admin/notify/test` | テストメールをすぐ送る。`{"recipients": [...]}`（省略すると保存済みの通知先）。1 分 5 回まで |
+| GET | `/api/admin/llm-usage?days=30` | AI のトークン使用量と推定費用（米ドル）。`today`・`month`（合計・回答 1 件あたり・キャッシュ利用率）、`daily`（直近 `days` 日、1〜90）、`by_model`・`by_purpose`、`current_model`・`current_model_priced` |
 | GET | `/api/admin/knowledge` | ナレッジベース全体（FAQ・商品・店舗情報）。取得分と手動登録を合わせた結果で、FAQ ごとに `source`（manual / crawl）、取得分には `key`、手動分には `manual_id` が付く。`manual` に追加・上書き・非表示の件数 |
 | GET | `/api/admin/knowledge/manual` | 手動登録の一覧。上書き・非表示の対象が取得分に見つからない行は `missing: true` |
 | POST | `/api/admin/knowledge/manual` | 手動登録。`{kind: "add", q, a, category?, enabled?}`（FAQ の追加）／`{kind: "override", target_key, a, category?}`（取得 FAQ の回答を差し替え）／`{kind: "hide", target_key}`（取得 FAQ を使わない）。同じ FAQ に 2 つ目の上書き・非表示は `409`、対象が無ければ `404`、上限 500 件 |
@@ -101,6 +106,7 @@
 | POST | `/api/admin/kb-gaps/topics` | AI で改善候補の質問を内容ごとに分類し、見出しを保存する（`group=ai` で使う）。`{status, kind, days}`。最大 150 文を 1 回で送る（メールアドレスは伏せる）。1 日の AI 上限に数える。AI 未接続は `400`、出力を読めなければ `502` |
 | DELETE | `/api/admin/kb-gaps/topics` | AI 分類の結果を消す |
 | POST | `/api/admin/messages/review` | 改善候補の対応状況を変える。`{ids: [bot メッセージ ID…], status: "resolved" \| "ignored" \| "open"}`（`open` で未対応に戻す。最大 500 件。存在しない ID は無視） |
+| GET | `/api/admin/categories` | 分類の定義（表示順・名称・説明）。会話一覧の分類の絞り込みに使う |
 | GET | `/api/admin/stats` | 統計と分類ごとの会話数（全メッセージを集計するため、管理画面は 30 秒ごとに取得） |
 | GET | `/api/admin/sessions/{id}` | 会話の詳細（メッセージ・分析データ・チケット） |
 | DELETE | `/api/admin/sessions/{id}` | 会話の削除（メッセージ・チケットを含む） |
@@ -154,5 +160,6 @@ API キーが環境変数で設定されている場合、または本番環境�
 | パス | 説明 |
 |---|---|
 | `/` | お客様画面。`/?demo=1` で自動デモを実行 |
-| `/admin` | 管理画面（未ログインの場合は `/admin/login` へリダイレクト） |
+| `/admin` | 管理画面（未ログインの場合は `/admin/login` へリダイレクト）。`/admin?session=会話 ID` で開くとその会話を表示（通知メールのリンク。未ログインならログイン後に表示） |
 | `/admin/login` | ログイン画面 |
+| `/widget-demo` | チャットウィジェットの動作確認用ダミー EC サイト（開発環境のみ。→ [widget.md](widget.md)） |

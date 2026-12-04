@@ -96,7 +96,10 @@ sudo systemctl restart ai-support
 - Anthropic Console で**月間の利用上限（Spend limit）**を設定
 - 管理画面を社内からのみ使う場合は、`deploy/nginx-ai-support.conf` の IP 制限のコメントを外して `setup.sh` を再実行
 
-### 9. EC サイトにチャットウィジェットを置く（任意）
+### 9. 有人対応のメール通知を設定する（任意）
+`/etc/ai-support.env` に `SMTP_HOST` などを設定して再起動し、管理画面の「メール通知」タブでテストメールを送ってから通知先を保存します。手順は [mail-notification.md](mail-notification.md) を参照してください。阿里雲は 25 番ポートが使えないため、587 か 465 を使います。
+
+### 10. EC サイトにチャットウィジェットを置く（任意）
 `/etc/ai-support.env` の `EMBED_ALLOWED_ORIGINS` に EC サイトのオリジンを設定して `sudo systemctl restart ai-support` を実行し、EC サイトの共通フッターに `<script src="https://<ドメイン>/js/widget.js" async></script>` を追加します。詳細は `widget.md` を参照してください。
 
 ## 運用
@@ -109,7 +112,8 @@ sudo systemctl restart ai-support
 | 設定を変える | `/etc/ai-support.env` を編集 → `sudo systemctl restart ai-support` |
 | パスワードを変える | `ADMIN_PASSWORD` を変更して再起動（既存のログインは無効化） |
 | ナレッジベースを更新する | 管理画面 →「ナレッジベース」→「公式サイトから再取得」 |
-| AI の利用状況を見る | 管理画面 →「AI モデル設定」の「本日の AI 回答数 / 上限」、Anthropic Console |
+| AI の利用状況を見る | 管理画面 →「AI モデル設定」の「本日の AI 回答数 / 上限」と「利用状況・費用（推定）」（日別・モデル別の推定費用）。正確な請求額は Anthropic Console |
+| 有人対応の通知を確認する | 管理画面 →「メール通知」の「最近の送信」（送信待ち・送信済み・失敗と失敗の理由） |
 | バックアップ | 毎日 3:00 に自動実行。ログは `/var/log/ai-support-backup.log` |
 
 ### バックアップからの復元
@@ -131,6 +135,8 @@ sudo systemctl start ai-support
 | 「未対応の OS」「python3.11 が見つからない」 | Alibaba Cloud Linux 2 / CentOS 7 などの古い OS。コンソールの「システムの再初期化」で Ubuntu 22.04 に変更し、手元の PC で `ssh-keygen -R <IP>` を実行してから再度アップロード |
 | 502 Bad Gateway | アプリが起動しているか：`sudo systemctl status ai-support`、`sudo journalctl -u ai-support -n 50` |
 | AI が回答しない | 管理画面の「接続テスト」のエラー内容。`ANTHROPIC_API_KEY` の設定と再起動。本日の上限に達していないか |
+| 有人対応の通知メールが届かない | 「メール通知」タブの警告と「最近の送信」の失敗理由。「テストメール送信」の結果。`SMTP_HOST` などの設定と再起動。認証エラーならアプリ パスワード、接続できないならポート（25 番は使えない。587 / 465）、迷惑メールフォルダ・Google Workspace の送信制限 |
+| 通知メールにリンクが入らない | `PUBLIC_BASE_URL` の設定（例：`https://support.example.com`）と再起動 |
 | 「リクエストが多すぎます」と表示される | レート制限。`CHAT_RATE_PER_MIN` / `LLM_DAILY_LIMIT` の値、Nginx の `limit_req_zone` |
 | ログインしてもログイン画面に戻る | ブラウザの Cookie が有効か。時刻のずれ（`timedatectl`） |
 | HTTPS 証明書の取得に失敗する | DNS の A レコードがサーバーの IP を指しているか、80 番ポートが開いているか |

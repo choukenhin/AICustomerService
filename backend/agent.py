@@ -26,6 +26,8 @@ from typing import Optional
 
 import anthropic
 
+import llm_usage
+
 # 既定は Haiku 5.5。複雑な質問だけ上位モデルに回したい場合は MODEL を "claude-opus-5-5" に。
 MODEL = "claude-haiku-5-5"
 MODEL_SIMPLE = "claude-haiku-5-5"
@@ -124,19 +126,25 @@ class Agent:
         }
 
     def reply(self, history: list[dict]) -> dict:
-        """非ストリーミングで 1 ターン回答する。Returns: {text(HTML), raw, trace, model, refusal}。
+        """非ストリーミングで 1 ターン回答する。
 
+        Returns: {text(HTML), raw, trace, model, refusal, truncated, usage}
         v5 #6：refusal（回答拒否）を返し、呼び出し側が「解決」に数えないようにする。
+        v12：truncated（max_tokens で途中で切れた）も「解決」に数えない。usage はトークン数（llm_usage.usage_dict）。
         """
-        raw, refusal = response_text(self.client.messages.create(**self._params(history)))
+        resp = self.client.messages.create(**self._params(history))
+        raw, refusal = response_text(resp)
+        truncated = getattr(resp, "stop_reason", None) == "max_tokens"
         trace = [{"step": "AI モデル", "detail": f"{self.model} が回答（ナレッジ付き）"
-                  + ("・回答拒否" if refusal else "")}]
-        return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal}
+                  + ("・回答拒否" if refusal else "") + ("・文字数の上限で途中まで" if truncated else "")}]
+        return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal,
+                "truncated": truncated, "usage": llm_usage.usage_dict(getattr(resp, "usage", None))}
 
     def stream_reply(self, history: list[dict], info: Optional[dict] = None):
         """回答をトークン単位で yield する（improvements #13）。
 
         v5 #6：info を渡すと、終了後に info["refusal"]（回答拒否だったか）を設定する。
+        v12：info["truncated"]（max_tokens で切れたか）と info["usage"]（トークン数）も設定する。
         """
         with self.client.messages.stream(**self._params(history)) as stream:
             for text in stream.text_stream:
@@ -146,3 +154,5 @@ class Agent:
                 final = getattr(stream, "get_final_message", None)
                 msg = final() if final else None
                 info["refusal"] = getattr(msg, "stop_reason", None) == "refusal"
+                info["truncated"] = getattr(msg, "stop_reason", None) == "max_tokens"
+                info["usage"] = llm_usage.usage_dict(getattr(msg, "usage", None))

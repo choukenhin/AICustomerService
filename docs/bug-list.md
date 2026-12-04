@@ -93,6 +93,14 @@
 - 单独输入电话号码会被当成注文番号，提示「位数不对」
 - `load_kb` 每次请求都读一次数据库中的版本号（性能问题，不影响结果）
 
+## 2026-12-04 v12・v13 实施中发现
+
+- [x] **B13 `backend/.env` 里的部分设置不生效**
+  - 位置：`main.py` 先 import `llm_usage` 等模块，后读 `backend/.env`；`llm_usage` 在 import 时就读了环境变量
+  - 现象：写在 `backend/.env` 里的 `LLM_PRICES_JSON`（v12）被忽略，用的是默认单价。服务器用的 `/etc/ai-support.env`（systemd 直接设成环境变量）不受影响
+  - 修复：读完 `.env` 后重新读取 `llm_usage` 的单价和 `notify`（v13）的设置（`llm_usage._load_price_overrides()`、`notify.load_config()`）
+  - 测试：用脚本按 `main.py` 的顺序读一个临时 `.env`（含 `SMTP_HOST`、`LLM_PRICES_JSON`）→ 重新读取前 `SMTP_HOST` 为空、单价表里没有该模型，重新读取后两者都生效 → **通过**；全部测试 318 passed
+
 ## 2026-12-04 安全检查
 
 范围：`backend/*.py`、`js/*.js`、`deploy/`。没有严重漏洞。S1～S4 已用脚本重现（结果见各条）。**全部未修复。**

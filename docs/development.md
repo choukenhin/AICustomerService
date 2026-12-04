@@ -29,7 +29,19 @@ cd backend
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt   # 初回のみ（pytest・httpx）
 .venv\Scripts\python.exe -m pytest
 ```
-`tests/` に単体テスト（`engine.py` の意図・分類・本人確認・返金の有人対応、`orders.py` の注文データ、`agent.py` の無害化）と結合テスト（`TestClient` による `/turn`・評価・セキュリティ・注文の管理 API）があります。
+`tests/` に単体テストと結合テストがあります（約 320 件）。
+
+| ファイル | 内容 |
+|---|---|
+| `test_engine.py` | 意図・分類・感情・本人確認・有人対応の判定（返品・健康・返金）・規定確認の例外 |
+| `test_agent.py` | Claude の出力の無害化・回答拒否 |
+| `test_orders.py` | 注文データ・取り込み |
+| `test_kb_manual.py` / `test_kb_gaps.py` | ナレッジの手動登録・改善候補 |
+| `test_crawler.py` | クローラーの解析・失敗時の扱い |
+| `test_api.py` | `TestClient` による結合テスト（`/turn`・ストリーミング・評価・セキュリティ・管理 API・AI の使用量（`test_v12_*`）・メール通知（`test_v13_*`）） |
+
+- AI は呼びません（`ANTHROPIC_API_KEY=""`）。AI の経路は `main.current_api_key` と `main._run_llm` / `main._stream_llm` を差し替えて確かめます
+- メールは送りません。`notify.send_mail` を差し替え、`notify.process_due` をテストから呼んで送信処理を確かめます
 
 ## 動作確認のポイント
 
@@ -37,6 +49,8 @@ cd backend
 - 開発環境では、デモ用の注文 100001〜100004（メールアドレスは注文照会時にヒント表示）が DB に入っています。管理画面の「注文」タブで確認できます
 - 管理画面の「リアルタイム監視」で、メッセージごとの意図・分類・信頼度・処理フローを確認できます
 - API の動作は http://localhost:8000/docs から試せます
+- 「AI モデル設定」タブの「利用状況・費用（推定）」は、AI を接続して回答させると記録されます
+- メール通知を試すには、`backend/.env` に `SMTP_HOST` などを設定して再起動し、「メール通知」タブの「テストメール送信」を使います（設定手順は [mail-notification.md](mail-notification.md)）。SMTP を設定しない場合、通知は送られず、他の動作は変わりません
 
 ## 拡張方法
 
@@ -59,6 +73,12 @@ cd backend
 - **engine との境界**：`Engine` は `get(注文番号)` を持つオブジェクト（`orders.OrderRepo`）だけを受け取ります。本番は `SqliteOrderRepo`（毎回 DB を読む）、テストは `MemoryOrderRepo`。店舗の注文システム（EC-CUBE の API 等）から直接読む場合は、同じ形の dict（`build_view` 参照）を返すクラスを作り、`main._set_kb` で渡します
 - **本人確認**：注文番号＋注文時のメールアドレス（大文字小文字・前後の空白は無視）。存在しない注文番号でも同じ応答にし、不一致は 3 回までです
 
+### メール通知の文面・条件を変える
+`backend/notify.py` の `handover_mail`（有人対応の通知）・`recipients_changed_mail`（通知先の変更）で文面を、環境変数 `NOTIFY_INTERVAL_MINUTES` / `NOTIFY_DAILY_LIMIT` で送る間隔・上限を変えます。通知は `main._persist_turn` がチケットを保存したときに積みます。メールにはお客様の個人情報（会話の本文・メールアドレス）を入れないでください。
+
+### AI の単価を変える
+`backend/llm_usage.py` の `PRICES`、または環境変数 `LLM_PRICES_JSON` で変更します。変更前の記録の費用は変わりません（記録時点の単価で保存）。
+
 ### 取得するページを追加する
 `backend/crawler.py` の `INFO_PAGES` にパスを追加し、ナレッジベースを再取得します。
 
@@ -73,3 +93,4 @@ cd backend
 - Claude の出力は `agent.render_llm_text()` で無害化してから表示する（生 HTML を実行させない）
 - 管理用の API は `admin_api`（`/api/admin/…`）に追加する。`admin_api` に追加した API は自動でログイン必須になる
 - 公開 API を追加する場合は、`rate_limit` と入力サイズの制限を必ず付ける
+- 新しい AI 呼び出しを追加した場合は、`main.record_llm_usage` で使用量を記録する（管理画面の費用に反映するため）

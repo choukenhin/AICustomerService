@@ -56,12 +56,13 @@
   function showTab(name) {
     activeTab = name;
     document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
-    for (const n of ["monitor", "tickets", "orders", "knowledge", "settings"]) $("#tab-" + n).hidden = n !== name;
+    for (const n of ["monitor", "tickets", "orders", "knowledge", "settings", "notify"]) $("#tab-" + n).hidden = n !== name;
     if (name === "monitor") refreshMonitor();
     if (name === "tickets") loadTickets();
     if (name === "orders") loadOrders();
     if (name === "knowledge") loadKnowledge();
     if (name === "settings") loadSettings();
+    if (name === "notify") loadNotify();
     if (isMobile()) {
       const t = document.querySelector(".tab.active");
       if (t) t.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -832,9 +833,113 @@
       $("#new-url").disabled = !s.base_url_editable;
       $("#cfg-save").disabled = !s.key_editable && !s.base_url_editable;
       $("#cfg-env-note").hidden = s.key_editable;
+      loadUsage();
       return s;
     } catch (e) { renderChip(null); showResult("err", esc(e.message)); }
   }
+
+  // ---------- 利用状況・費用（推定） ----------
+  const num = n => Number(n || 0).toLocaleString("ja-JP");
+  function money(usd) {   // 推定費用は米ドルのみで表示する
+    const u = Number(usd || 0);
+    return "$" + (u < 1 ? u.toFixed(4) : u.toFixed(2));
+  }
+  async function loadUsage() {
+    let d;
+    try { d = await api("GET", "/api/admin/llm-usage?days=30"); }
+    catch (e) { $("#usage-warn").hidden = false; $("#usage-warn").textContent = "利用状況を読み込めません：" + e.message; return; }
+    const t = d.today, m = d.month;
+    $("#usage-today-cost").textContent = money(t.cost_usd);
+    $("#usage-today-sub").textContent = `${num(t.calls)} 回`;
+    $("#usage-month-cost").textContent = money(m.cost_usd);
+    $("#usage-month-sub").textContent = `${num(m.calls)} 回（うち回答 ${num(m.answers)}）`;
+    $("#usage-calls").textContent = `${num(m.calls)} 回` + (m.estimated ? `（うち推定 ${num(m.estimated)}）` : "");
+    $("#usage-tokens").textContent = `${num(m.input_tokens)} / ${num(m.output_tokens)}`;
+    $("#usage-cache").textContent = `${num(m.cache_write)} / ${num(m.cache_read)}`;
+    $("#usage-hit").textContent = m.cache_hit_rate == null ? "-" : (m.cache_hit_rate * 100).toFixed(1) + "%";
+    $("#usage-per").textContent = m.cost_per_answer_usd == null ? "-" : money(m.cost_per_answer_usd);
+    // 注意書き：現在のモデルの単価が分からない／単価不明の記録がある
+    const warns = [];
+    if (!d.current_model_priced) warns.push(`現在のモデル（${d.current_model}）の単価が登録されていないため、費用は計算されません（環境変数 LLM_PRICES_JSON で追加できます）。`);
+    if (m.unpriced) warns.push(`今月 ${num(m.unpriced)} 件は単価不明のため費用に含まれていません。`);
+    $("#usage-warn").hidden = !warns.length;
+    $("#usage-warn").textContent = warns.join(" ");
+    // 日別の棒グラフ（高さは JS で指定。CSP でインライン style 属性は使えない）
+    const chart = $("#usage-chart");
+    chart.textContent = "";
+    const max = Math.max(...d.daily.map(x => x.cost_usd), 0);
+    for (const x of d.daily) {
+      const bar = document.createElement("div");
+      bar.className = "usage-bar";
+      bar.title = `${x.day}：${money(x.cost_usd)}・${num(x.calls)} 回`;
+      const fill = document.createElement("i");
+      fill.style.height = max > 0 ? Math.max(x.cost_usd > 0 ? 3 : 0, x.cost_usd / max * 100) + "%" : "0";
+      bar.appendChild(fill);
+      chart.appendChild(bar);
+    }
+    $("#usage-axis-from").textContent = d.daily.length ? d.daily[0].day.slice(5) : "";
+    $("#usage-axis-to").textContent = d.daily.length ? d.daily[d.daily.length - 1].day.slice(5) : "";
+    $("#usage-axis-max").textContent = max > 0 ? "最大 " + money(max) : "";
+    // モデル別
+    $("#usage-models").innerHTML = d.by_model.length ? d.by_model.map(x => `<tr><td>${esc(x.model)}</td><td>${num(x.calls)}</td>` +
+      `<td>${num(x.input_tokens + x.cache_write + x.cache_read)}</td><td>${num(x.output_tokens)}</td>` +
+      `<td>${x.unpriced === x.calls ? "単価不明" : money(x.cost_usd)}</td></tr>`).join("")
+      : `<tr><td colspan="5" class="muted">まだ記録がありません</td></tr>`;
+  }
+  $("#usage-reload").onclick = loadUsage;
+
+  // ---------- v13：有人対応のメール通知 ----------
+  const NTF_STATUS = { pending: ["送信待ち", "orange"], sent: ["送信済み", "green"], failed: ["失敗", "red"] };
+  const NTF_KIND = { handover: "有人対応", recipients_changed: "通知先の変更" };
+  function ntfResult(type, text) {
+    const r = $("#ntf-result");
+    r.hidden = !text; r.className = "test-result " + type; r.textContent = text || "";
+  }
+  const ntfAddresses = () => $("#ntf-to").value.split(/[\s,;、]+/).map(a => a.trim()).filter(Boolean);
+  function renderNotify(n) {
+    $("#ntf-smtp").textContent = n.smtp_configured ? `${n.smtp_host}:${n.smtp_port}` : "未設定";
+    $("#ntf-from").textContent = n.sender || "-";
+    $("#ntf-limits").textContent = `同じ会話は ${n.interval_minutes} 分に 1 通・1 日 ${n.daily_limit > 0 ? n.daily_limit + " 通まで" : "無制限"}`;
+    $("#ntf-enabled").checked = n.enabled;
+    $("#ntf-to").value = n.recipients.join("\n");
+    $("#ntf-to-note").textContent = `（1 行に 1 件、最大 ${n.max_recipients} 件）` +
+      (n.recipients_source === "env" ? "・現在はサーバーの環境変数の値です" : "");
+    $("#ntf-test").disabled = !n.smtp_configured;
+    const warns = [];
+    if (!n.smtp_configured) warns.push("送信サーバーが設定されていないため、通知は送られません。サーバーの環境変数 SMTP_HOST・SMTP_USER・SMTP_PASSWORD などを設定してください（宛先の保存はできます）。");
+    else if (!n.enabled) warns.push("通知はオフです。");
+    else if (!n.recipients.length) warns.push("通知先がないため、通知は送られません。");
+    if (n.smtp_configured && !n.link_enabled) warns.push("環境変数 PUBLIC_BASE_URL が未設定のため、メールに会話へのリンクが入りません（受付番号のみ）。");
+    $("#ntf-warn").hidden = !warns.length;
+    $("#ntf-warn").textContent = warns.join(" ");
+    $("#ntf-recent").innerHTML = n.recent.length ? n.recent.map(x => {
+      const [label, color] = NTF_STATUS[x.status] || [x.status, "gray"];
+      return `<tr><td>${esc(fmt(x.created_at))}</td><td>${esc(NTF_KIND[x.kind] || x.kind)}</td>` +
+        `<td><span class="pill ${color}">${esc(label)}</span>` +
+        (x.last_error ? `<div class="muted ntf-err">${esc(x.last_error)}</div>` : "") + `</td></tr>`;
+    }).join("") : `<tr><td colspan="3" class="muted">まだ送信していません</td></tr>`;
+  }
+  async function loadNotify() {
+    try { renderNotify(await api("GET", "/api/admin/notify")); }
+    catch (e) { ntfResult("err", "通知設定を読み込めません：" + e.message); }
+  }
+  $("#ntf-save").onclick = async () => {
+    try {
+      renderNotify(await api("PUT", "/api/admin/notify", { enabled: $("#ntf-enabled").checked, recipients: ntfAddresses() }));
+      ntfResult("ok", "通知設定を保存しました");
+    } catch (e) { ntfResult("err", "保存に失敗しました：" + e.message); }
+  };
+  $("#ntf-test").onclick = async () => {
+    const to = ntfAddresses();
+    if (!to.length) { ntfResult("err", "通知先メールアドレスを入力してください"); return; }
+    ntfResult("info", "送信しています…");
+    $("#ntf-test").disabled = true;
+    try {
+      const r = await api("POST", "/api/admin/notify/test", { recipients: to });
+      ntfResult("ok", `✅ テストメールを送信しました（${r.recipients.join(", ")}・${r.ms} ms）。届いたか確認してください。宛先を変えた場合は「保存」も押してください`);
+    } catch (e) { ntfResult("err", "❌ " + e.message); }
+    finally { $("#ntf-test").disabled = false; }
+  };
 
   $("#toggle-new-key").onclick = () => { const i = $("#new-key"); i.type = i.type === "password" ? "text" : "password"; };
 
@@ -870,4 +975,12 @@
   if (history.state && history.state.adminView) history.replaceState(null, "");   // 再読み込み時は一覧から
   loadSettings().then(() => { result.hidden = true; });
   loadCategories().then(refreshMonitor);
+  // v13：通知メールのリンク（/admin?session=会話 ID）から開いたら、その会話を表示する
+  const linked = new URLSearchParams(location.search).get("session") || "";
+  if (/^[\w-]{1,80}$/.test(linked)) {
+    history.replaceState(history.state, "", location.pathname);
+    $("#follow").checked = false;
+    showTab("monitor");
+    openSessionView(linked);
+  }
 })();

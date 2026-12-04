@@ -41,7 +41,6 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 
 .detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .detail-title { font-weight: 600; }
-.hint { font-size: 12px; padding-top: 6px; }
 #detail { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 #detail[hidden] { display: none; }
 #d-messages { padding: 12px 4px; }
@@ -205,7 +204,7 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 @media (max-width: 860px) and (max-height: 500px) {
   .topbar { padding-top: 4px; padding-bottom: 4px; }
   .tabs { padding-top: 4px; }
-  #tab-monitor .admin-stats, .hint { display: none; }
+  #tab-monitor .admin-stats { display: none; }
 }
 
 @media (max-width: 600px) {
@@ -251,3 +250,44 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
   .gap-filters { justify-content: flex-start; }
   #gap-block .kb-block-head { flex-direction: column; align-items: stretch; }
 }
+
+/* 利用状況・費用（推定） */
+/* PC：接続設定と利用状況を同じ幅・同じ高さで左右に並べる（行の高さ＝高い方。低い方は下が空く）。
+   スマホ（860px 以下）は上下 */
+#tab-settings { overflow-y: auto; display: grid; grid-template-columns: repeat(2, minmax(0, 600px));
+  align-items: stretch; align-content: start; }
+#tab-settings[hidden] { display: none; }
+#tab-settings > .settings-block { max-width: none; min-width: 0; }
+@media (max-width: 860px) {
+  #tab-settings { grid-template-columns: minmax(0, 1fr); align-items: start; }
+  #usage-block { margin-top: 0; }
+  .usage-table { font-size: 12px; }
+  .usage-table td, .usage-table th { padding: 6px 4px; }
+}
+.usage-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 10px; }
+.usage-cards div { background: var(--bg); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.usage-cards span, .usage-cards small { font-size: 12px; color: var(--muted); }
+.usage-cards b { font-size: 18px; }
+.usage-h { font-size: 13px; margin: 14px 0 6px; }
+.usage-chart { display: flex; align-items: flex-end; gap: 2px; height: 90px; padding: 4px; background: var(--bg); border-radius: 8px; }
+.usage-bar { flex: 1; height: 100%; display: flex; align-items: flex-end; }
+.usage-bar i { display: block; width: 100%; background: var(--primary); border-radius: 2px 2px 0 0; }
+.usage-bar:hover i { opacity: .7; }
+.usage-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.usage-table td, .usage-table th { padding: 6px 8px; }
+.usage-table td:not(:first-child), .usage-table th:not(:first-child) { text-align: right; white-space: nowrap; }
+.usage-table td:first-child { overflow-wrap: anywhere; }
+
+/* 有人対応のメール通知（v13）：専用タブ */
+#tab-notify { overflow-y: auto; }
+#tab-notify > * { flex-shrink: 0; }
+#notify-block { max-width: 640px; }
+#notify-block textarea {
+  width: 100%; font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); outline: none; resize: vertical;
+}
+#notify-block textarea:focus { border-color: var(--primary); }
+.ntf-toggle { margin-top: 10px; font-size: 13px; color: var(--text); }
+.ntf-toggle input { flex: none; width: auto; padding: 0; }
+.ntf-table td:not(:first-child), .ntf-table th:not(:first-child) { text-align: left; }
+.ntf-err { font-size: 11px; white-space: normal; margin-top: 2px; }

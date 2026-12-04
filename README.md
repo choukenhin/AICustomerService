@@ -7,11 +7,21 @@
 
 | 画面 | 内容 |
 |---|---|
-| **お客様画面**（`/`） | チャットウィンドウのみ。日本語・中国語の質問に対応。FAQ 回答、商品案内、注文照会・配送状況（DB の注文データ・本人確認つき）、返品・返金・健康相談などはお問い合わせフォームを案内 |
-| **管理画面**（`/admin`、要ログイン） | リアルタイム監視（会話ログ・メッセージごとの分析・処理フロー）、チケット管理、ナレッジベースの閲覧と再取得、AI モデル設定、自動デモ |
+| **お客様画面**（`/`） | チャットウィンドウのみ。日本語・中国語の質問に対応。FAQ 回答、商品案内、注文照会・配送状況（DB の注文データ・本人確認つき）、返品・返金・健康相談などはお問い合わせフォームを案内。EC サイトに `<script>` 1 行で埋め込めるチャットウィジェットあり（`js/widget.js`） |
+| **管理画面**（`/admin`、要ログイン） | 次のタブと自動デモ |
+
+| 管理画面のタブ | 内容 |
+|---|---|
+| リアルタイム監視 | 会話一覧・会話ログ・メッセージごとの分析（意図・分類・感情・処理フロー）。分類・改善候補での絞り込み |
+| チケット | 有人対応になった会話の記録（未対応 / 対応中 / 完了） |
+| 注文 | 注文・商品データの一覧・詳細・JSON の取り込み |
+| ナレッジベース | FAQ・商品・店舗情報の閲覧、公式サイトからの再取得、FAQ の手動登録（追加・上書き・非表示）、改善候補（👎 の回答・答えられなかった質問） |
+| AI モデル設定 | API キー・エンドポイントの設定と接続テスト、利用状況・費用（推定、米ドル） |
+| メール通知 | 有人対応になったときに管理者へ送るメールの設定（通知先・テストメール・送信履歴） |
 
 - AI モデル未接続でもルールエンジンだけで動作します（公式 FAQ の原文・商品カードを表示）
 - AI モデル接続時は、ナレッジベースをもとにお客様の言語で回答します
+- 有人対応（返品・クレーム・健康相談・返金・お客様の希望）は、お客様にはお問い合わせフォームを案内するだけです。SMTP を設定すると、管理者にメールで通知します（お客様にはメールを送りません）
 
 ## クイックスタート（Windows）
 
@@ -32,6 +42,7 @@
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | システム構成、メッセージ処理の流れ、データモデル、ディレクトリ構成 |
 | [docs/classification-requirements.md](docs/classification-requirements.md) | 問い合わせ分類の要件定義（10 分類・判定ルール・管理画面の絞り込み） |
+| [docs/classification-and-rules.md](docs/classification-and-rules.md) | 自動回答するか有人対応にするかの判定ルール |
 | [docs/human-handover-requirements.md](docs/human-handover-requirements.md) | 有人対応への切り替え（AI → 担当者のリアルタイム対応）の要件定義（**不採用**：v7 で引き継ぎはお問い合わせフォームのみと決定） |
 | [docs/knowledge-base.md](docs/knowledge-base.md) | ナレッジベースの取得（クローラー）、検索の仕組み、更新方法 |
 | [docs/api.md](docs/api.md) | API リファレンス（公開 API・管理 API） |
@@ -39,16 +50,22 @@
 | [docs/development.md](docs/development.md) | ローカル開発、機能の拡張方法 |
 | [docs/deployment.md](docs/deployment.md) | Alibaba Cloud（東京リージョン）へのデプロイと運用 |
 | [docs/security.md](docs/security.md) | セキュリティ対策、個人情報の取り扱い、既知の制限 |
+| [docs/widget.md](docs/widget.md) | EC サイトへのチャットウィジェットの埋め込み |
+| [docs/mail-notification.md](docs/mail-notification.md) | 有人対応のメール通知の設定手順（Google Workspace） |
+| [docs/TODO.md](docs/TODO.md) | 商用化に向けた課題一覧（中国語） |
+| [docs/bug-list.md](docs/bug-list.md) | バグ・セキュリティ検査の結果と対応状況（中国語） |
+| `docs/improvements*.md` | 各バージョンの変更記録（中国語。最新は [v13：有人対応のメール通知](docs/improvements-v13.md)、[v12：利用状況・費用](docs/improvements-v12.md)） |
 
 ## 技術スタック
 
 - フロントエンド：HTML / CSS / JavaScript（フレームワーク・ビルド不要）
 - バックエンド：Python 3.12、FastAPI、uvicorn、SQLite
 - AI：Claude API（`claude-haiku-5-5`、Anthropic 公式 Python SDK。モデル ID は `backend/agent.py` の `MODEL` で変更）
+- メール通知：SMTP（Python 標準の `smtplib`。Google Workspace など）
 - クローラー：urllib + Beautiful Soup
 - 本番環境：Ubuntu、Nginx、systemd、Let's Encrypt
 
 ## 注意事項
 
-- 注文照会・返金はダミーデータです。実運用には店舗の注文システムとの連携が必要です
+- 注文データは DB に保存します。開発環境ではデモ用の注文（100001〜100004）が入ります。実運用では店舗の注文システムからの取り込み・連携が必要です（返金はチャットでは扱わず、お問い合わせフォームへ案内）
 - ナレッジベースは第三者（いいもの本舗）のサイトの内容です。デモ以外で利用する場合は、事前に権利者の許諾を得てください

@@ -43,6 +43,8 @@ import agent
 import engine
 import kb_manual
 import kb_gaps
+import llm_usage
+import notify
 import orders
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -69,6 +71,9 @@ def _load_dotenv(path: Path) -> None:
 
 
 _load_dotenv(BASE_DIR / ".env")
+# .env を読む前に import したモジュールの設定を読み直す（.env の値が無視されないように）
+llm_usage._load_price_overrides()
+notify.load_config()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -239,6 +244,8 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
         conn.executescript(orders.ORDERS_SCHEMA)        # v6：注文・商品（orders.py）
         conn.executescript(kb_manual.KB_MANUAL_SCHEMA)  # v9：ナレッジの手動登録（kb_manual.py）
+        conn.executescript(notify.NOTIFY_SCHEMA)        # v13：有人対応の管理者メール通知（notify.py）
+        conn.executescript(llm_usage.LLM_USAGE_SCHEMA)  # v12：AI のトークン使用量・推定費用（llm_usage.py）
         for table, col, sql in COLUMN_MIGRATIONS:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -344,6 +351,25 @@ def mask_key(key: str) -> str:
     return key[:7] + "…" + key[-4:] if len(key) > 14 else "設定済み"
 
 
+NOTIFY_ENABLED_KEY = "notify_enabled"   # v13："0" = 通知しない（未設定 = する）
+NOTIFY_TO_KEY = "notify_to"             # v13：宛先（JSON 配列）。未設定なら環境変数 NOTIFY_EMAIL_TO
+
+
+def _notify_settings(conn) -> tuple[bool, list[str], str]:
+    """(通知するか, 宛先, 宛先の出どころ db / env / "")。"""
+    rows = {r["key"]: r["value"] for r in conn.execute(
+        "SELECT key, value FROM settings WHERE key IN (?, ?)", (NOTIFY_ENABLED_KEY, NOTIFY_TO_KEY))}
+    enabled = rows.get(NOTIFY_ENABLED_KEY, "1") != "0"
+    if NOTIFY_TO_KEY in rows:
+        try:
+            return enabled, notify.parse_recipients(json.loads(rows[NOTIFY_TO_KEY])), "db"
+        except (ValueError, TypeError):
+            log.warning("保存されている通知先を読み込めませんでした")
+            return enabled, [], "db"
+    env = notify.env_recipients()
+    return enabled, env, "env" if env else ""
+
+
 EMPTY_SESSION_TTL = 86400   # v5 #10：メッセージの無い会話は作成から 1 日で削除する
 
 
@@ -361,7 +387,21 @@ def purge_old_sessions() -> int:
         if RETENTION_DAYS > 0:
             n += conn.execute("DELETE FROM sessions WHERE updated_at < ?",
                               (now - RETENTION_DAYS * 86400,)).rowcount
+        llm_usage.purge(conn, now)     # v12：使用量の記録は会話とは別に KEEP_DAYS 日残す（件数には数えない）
+        notify.purge(conn, now)        # v13：送信済み・失敗の通知の記録（本文に個人情報は含まない）
     return n
+
+
+def record_llm_usage(purpose: str, model: str, usage: Optional[dict], *, session_id: Optional[str] = None,
+                     estimated: bool = False) -> None:
+    """AI のトークン使用量を記録する（v12）。記録に失敗してもお客様への応答は止めない。"""
+    if not usage:
+        return
+    try:
+        with db() as conn:
+            llm_usage.record(conn, purpose, model, usage, session_id=session_id, estimated=estimated)
+    except Exception:  # noqa: BLE001
+        log.exception("AI の使用量を記録できませんでした")
 
 
 # ============================================================
@@ -667,8 +707,12 @@ def kb_system_prompt() -> str:
 # Claude 呼び出し
 # ============================================================
 
-def call_claude(api_key: str, base_url: str, system: Any, messages: list[dict], max_tokens: int = 1024) -> str:
-    """Claude を呼び出す。SDK の例外は日本語のメッセージに変換する。"""
+def call_claude(api_key: str, base_url: str, system: Any, messages: list[dict], max_tokens: int = 1024,
+                purpose: str = "test") -> str:
+    """Claude を呼び出す。SDK の例外は日本語のメッセージに変換する。
+
+    purpose：使用量の記録（llm_usage）の用途。test（接続テスト）/ classify（改善候補の AI 分類）。
+    """
     if not api_key:
         raise HTTPException(400, "API キーが設定されていません")
     client = anthropic.Anthropic(api_key=api_key, base_url=base_url or DEFAULT_BASE_URL, timeout=60.0, max_retries=1)
@@ -695,6 +739,7 @@ def call_claude(api_key: str, base_url: str, system: Any, messages: list[dict], 
     except anthropic.APIConnectionError:
         raise HTTPException(502, "AI モデルの API に接続できません（プロキシが必要か、エンドポイントが誤っている可能性があります）")
 
+    record_llm_usage(purpose, MODEL, llm_usage.usage_dict(getattr(resp, "usage", None)))   # v12
     return agent.response_text(resp)[0]
 
 
@@ -717,6 +762,7 @@ def _retention_worker() -> None:
 async def lifespan(app: FastAPI):
     init_db()
     threading.Thread(target=_retention_worker, daemon=True).start()
+    notify.start_worker(db)            # v13：有人対応の通知メールを裏で送る（SMTP 未設定なら何もしない）
     print(f"[起動] 環境：{APP_ENV} / AI キー：{'環境変数' if ENV_API_KEY else ('DB' if current_api_key() else '未設定')}", flush=True)
     if ADMIN_PASSWORD_FROM_FILE:
         # v2 #7：ログに平文パスワードを残さない。本番では決して出力しない。
@@ -912,11 +958,14 @@ def turn(sid: str, body: TurnIn, request: Request):
         with _llm_guard(request, res) as use_llm:
             if use_llm:
                 llm = _run_llm(_llm_history(history, text), _is_simple(res))
+                record_llm_usage("answer", llm.get("model") or agent.model_for(_is_simple(res)),
+                                 llm.get("usage"), session_id=sid)                # v12
                 res["text"] = llm["text"]
                 llm_raw = llm["raw"]
                 source = "llm"
                 _insert_trace(res, llm["trace"])
-                res["solved"] = not llm.get("refusal")          # v5 #6：回答拒否は解決に数えない
+                # v5 #6：回答拒否は解決に数えない。v12：文字数の上限で切れた回答も数えない
+                res["solved"] = not llm.get("refusal") and not llm.get("truncated")
 
         bot_id = _persist_turn(sid, text, res, source, llm_raw, new_pending, verified)
     return {"reply": res["text"], "quick": res.get("quick"), "handover": res["handover"],
@@ -1049,6 +1098,7 @@ def _persist_turn(sid, text, res, source, llm_raw, new_pending, verified) -> int
             (sid, res["text"], source, json.dumps(bot_meta, ensure_ascii=False), now),
         )
         bot_id = bot_cur.lastrowid
+        saved_tickets = []
         for tk in res["tickets"]:
             # bug B11：受付番号が万一重なっても黙って捨てず、番号を振り直して保存する
             tid = tk["id"]
@@ -1059,6 +1109,7 @@ def _persist_turn(sid, text, res, source, llm_raw, new_pending, verified) -> int
                     (tid, sid, tk["reason"], tk["detail"], TICKET_STATUSES[0], now, now),
                 )
                 if cur.rowcount:
+                    saved_tickets.append({"id": tid, "reason": tk["reason"]})
                     break
                 tid = engine.new_ticket_id()
             else:
@@ -1075,7 +1126,24 @@ def _persist_turn(sid, text, res, source, llm_raw, new_pending, verified) -> int
              json.dumps(new_pending, ensure_ascii=False) if new_pending else None,
              json.dumps(sorted(verified), ensure_ascii=False) if verified else None, sid),
         )
+        queued = _queue_handover_notice(conn, sid, saved_tickets, now) if saved_tickets else False
+    if queued:
+        notify.wake()
     return bot_id
+
+
+def _queue_handover_notice(conn, sid: str, tickets: list[dict], now: float) -> bool:
+    """v13：有人対応になったら管理者へのメール通知を積む（お客様への対応は変えない）。
+
+    どんな失敗でも会話の保存・お客様への回答は止めない。"""
+    try:
+        enabled, recipients, _ = _notify_settings(conn)
+        if not enabled:
+            return False
+        return notify.queue_handover(conn, sid, tickets, recipients, now) == "queued"
+    except Exception:  # noqa: BLE001
+        log.exception("有人対応の通知を登録できませんでした（session=%s）", sid)
+        return False
 
 
 @app.post("/api/sessions/{sid}/turn/stream")
@@ -1152,14 +1220,20 @@ def _stream_turn(sid, text, request, pending, verified, history, sse):
                     partial = "".join(acc).strip()
                     if partial:
                         use_llm_answer(partial, False, "回答中にお客様が切断（途中まで保存）")
+                        _record_partial_usage(model, partial, sid)     # v12：usage が返らないので推定
                     raise
+                # v12：最後まで受け取れたら usage を記録する（空の回答・拒否でも費用は発生している）
+                record_llm_usage("answer", model, info.get("usage"), session_id=sid)
                 raw = "".join(acc).strip()
                 refusal = bool(info.get("refusal"))
                 if refusal:
                     raw = agent.REFUSAL_REPLY        # 拒否時は本文が空のことがある → 定型文で案内
                 elif not raw:
                     raise RuntimeError("AI の回答が空でした")   # 兜底回答に切り替える
-                use_llm_answer(raw, not refusal, "回答")      # v5 #6：回答拒否は解決に数えない
+                truncated = bool(info.get("truncated"))
+                # v5 #6：回答拒否は解決に数えない。v12：文字数の上限で切れた回答も数えない
+                use_llm_answer(raw, not refusal and not truncated,
+                               "回答" + ("（文字数の上限で途中まで）" if truncated else ""))
 
         finalize()
         yield sse({"type": "done", "reply": res["text"], "quick": res.get("quick"),
@@ -1172,6 +1246,16 @@ def _stream_turn(sid, text, request, pending, verified, history, sse):
             finalize()
         except Exception:
             log.exception("ターンの保存に失敗しました（session=%s）", sid)
+
+
+def _record_partial_usage(model: str, partial: str, sid: str) -> None:
+    """回答中に切断された分の使用量を推定して記録する（v12）。"""
+    try:
+        with db() as conn:
+            u = llm_usage.estimate_partial(conn, model, partial)
+            llm_usage.record(conn, "answer", model, u, session_id=sid, estimated=True)
+    except Exception:  # noqa: BLE001
+        log.exception("AI の使用量（推定）を記録できませんでした")
 
 
 def _stream_llm(history: list[dict], simple: bool, info: Optional[dict] = None):
@@ -1283,6 +1367,20 @@ def read_settings():
     }
 
 
+@admin_api.get("/llm-usage")
+def get_llm_usage(days: int = 30):
+    """AI のトークン使用量と推定費用（v12：管理画面「AI モデル設定」の「利用状況・費用（推定）」）。
+
+    今日・今月の合計、直近 days 日の日別・モデル別・用途別。費用は記録時点の単価による推定（米ドル）。
+    """
+    days = max(1, min(days, 90))
+    with db() as conn:
+        data = llm_usage.summary(conn, days)
+    data["current_model"] = MODEL
+    data["current_model_priced"] = MODEL in llm_usage.PRICES
+    return data
+
+
 @admin_api.put("/settings")
 def save_settings(body: SettingsIn):
     if body.api_key:
@@ -1320,6 +1418,98 @@ def test_settings(body: SettingsIn):
     t0 = time.time()
     text = call_claude(key, url, "", [{"role": "user", "content": "「接続成功」とだけ返答してください。"}], max_tokens=256)
     return {"ok": True, "reply": text or "（接続済み）", "ms": int((time.time() - t0) * 1000), "model": MODEL}
+
+
+# ---------- v13：有人対応の管理者メール通知 ----------
+
+class NotifyIn(BaseModel):
+    enabled: bool = True
+    recipients: list[str] = Field(default_factory=list, max_length=50)
+
+
+class NotifyTestIn(BaseModel):
+    recipients: Optional[list[str]] = Field(default=None, max_length=50)   # None = 保存済みの宛先
+
+
+def _notify_view() -> dict:
+    with db() as conn:
+        enabled, recipients, source = _notify_settings(conn)
+        recent = notify.recent(conn)
+    return {
+        "smtp_configured": notify.smtp_configured(),
+        "smtp_host": notify.SMTP_HOST,
+        "smtp_port": notify.SMTP_PORT,
+        "sender": notify.NOTIFY_EMAIL_FROM,
+        "enabled": enabled,
+        "recipients": recipients,
+        "recipients_source": source,
+        "max_recipients": notify.MAX_RECIPIENTS,
+        "link_enabled": bool(notify.PUBLIC_BASE_URL),
+        "interval_minutes": notify.NOTIFY_INTERVAL_MINUTES,
+        "daily_limit": notify.NOTIFY_DAILY_LIMIT,
+        "recent": recent,
+    }
+
+
+@admin_api.get("/notify")
+def get_notify():
+    return _notify_view()
+
+
+@admin_api.put("/notify")
+def save_notify(body: NotifyIn, request: Request):
+    try:
+        new = notify.parse_recipients(body.recipients)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    now = time.time()
+    with db() as conn:
+        _, old, _ = _notify_settings(conn)
+        conn.execute("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     (NOTIFY_ENABLED_KEY, "1" if body.enabled else "0"))
+        conn.execute("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     (NOTIFY_TO_KEY, json.dumps(new, ensure_ascii=False)))
+        changed = [a.lower() for a in old] != [a.lower() for a in new]
+        queued = False
+        if changed:
+            ip = client_ip(request)
+            log.warning("有人対応の通知先が変更されました（%s → %s、IP %s）", ", ".join(old) or "なし", ", ".join(new) or "なし", ip)
+            # 乗っ取りで宛先を書き換えられても気づけるよう、変更前の宛先に知らせる
+            if old and notify.smtp_configured():
+                subject, text = notify.recipients_changed_mail(old, new, ip, now)
+                notify.enqueue(conn, "recipients_changed", old, subject, text, now=now)
+                queued = True
+    if queued:
+        notify.wake()
+    return _notify_view()
+
+
+@admin_api.post("/notify/test")
+def test_notify(body: NotifyTestIn, request: Request):
+    """テストメールをすぐに送る（送信待ちには積まない）。"""
+    rate_limit(request, "notify_test", 5)
+    if not notify.smtp_configured():
+        raise HTTPException(400, "SMTP が設定されていません（サーバーの環境変数 SMTP_HOST などを設定してください）")
+    try:
+        if body.recipients is not None:
+            to = notify.parse_recipients(body.recipients)
+        else:
+            with db() as conn:
+                to = _notify_settings(conn)[1]
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not to:
+        raise HTTPException(400, "宛先がありません")
+    t0 = time.time()
+    try:
+        notify.send_mail(to, "【AIサポート】テストメール",
+                         "有人対応のメール通知のテストです。\n"
+                         "このメールが届いていれば、AI チャットで有人対応が必要になったときに通知が届きます。\n\n"
+                         "※ このメールは自動送信です。返信しないでください。\n")
+    except Exception as e:  # noqa: BLE001
+        log.warning("テストメールの送信に失敗しました：%s", notify.describe_error(e))
+        raise HTTPException(502, notify.describe_error(e))
+    return {"ok": True, "recipients": to, "ms": int((time.time() - t0) * 1000)}
 
 
 @admin_api.get("/knowledge")
@@ -1559,7 +1749,8 @@ def classify_kb_gaps(body: GapTopicsIn, request: Request):
     try:
         masked = [engine.mask_emails(q, EMAIL_MASK) for q in questions]          # メールアドレスは送らない（v5 #5）
         text = call_claude(key, current_base_url(), kb_gaps.AI_SYSTEM,
-                           [{"role": "user", "content": kb_gaps.ai_prompt(masked)}], max_tokens=4000)
+                           [{"role": "user", "content": kb_gaps.ai_prompt(masked)}], max_tokens=4000,
+                           purpose="classify")
         new = kb_gaps.parse_ai_topics(text, keys)
     except ValueError as e:
         refund_daily_llm_quota()
@@ -1922,17 +2113,26 @@ if not IS_PROD:
         return _page("widget-demo.html")
 
 
+_SESSION_LINK_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def _session_query(request: Request) -> str:
+    """v13：通知メールのリンク（/admin?session=会話 ID）をログイン画面の前後で引き継ぐ。不正な値は捨てる。"""
+    sid = request.query_params.get("session", "")
+    return f"?session={sid}" if _SESSION_LINK_RE.match(sid) else ""
+
+
 @app.get("/admin")
 def admin(request: Request):
     if not is_admin(request):
-        return RedirectResponse("/admin/login", status_code=303)
+        return RedirectResponse("/admin/login" + _session_query(request), status_code=303)
     return _page("admin.html")
 
 
 @app.get("/admin/login")
 def admin_login_page(request: Request):
     if is_admin(request):
-        return RedirectResponse("/admin", status_code=303)
+        return RedirectResponse("/admin" + _session_query(request), status_code=303)
     return _page("admin-login.html")
 
 

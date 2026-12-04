@@ -25,6 +25,7 @@
     <button class="tab" data-tab="orders">注文</button>
     <button class="tab" data-tab="knowledge">ナレッジベース</button>
     <button class="tab" data-tab="settings">AI モデル設定</button>
+    <button class="tab" data-tab="notify">メール通知</button>
   </nav>
 
   <!-- リアルタイム監視 -->
@@ -77,7 +78,6 @@
             </div>
             <button id="d-delete" class="danger">会話を削除</button>
           </div>
-          <div class="muted hint"><span class="pc-only">お客様のメッセージをクリックすると分析結果を表示します →</span><span class="m-only">お客様のメッセージをタップすると分析結果を表示します</span></div>
           <div id="d-messages" class="messages"></div>
         </div>
       </div>
@@ -277,6 +277,58 @@
         <button id="cfg-save" class="primary">保存</button>
       </div>
       <p class="muted">🔒 画面には先頭と末尾の数文字のみ表示されます。本番環境ではキーを環境変数で管理し、データベースには保存しません。未接続の場合、お客様画面はルールエンジンのみで回答します。</p>
+    </div>
+
+    <div class="block settings-block" id="usage-block">
+      <div class="kb-head">
+        <h3>利用状況・費用（推定）</h3>
+        <button id="usage-reload" type="button">更新</button>
+      </div>
+      <div id="usage-warn" class="test-result info" hidden></div>
+      <div class="usage-cards">
+        <div><span>本日</span><b id="usage-today-cost">-</b><small id="usage-today-sub"></small></div>
+        <div><span>今月</span><b id="usage-month-cost">-</b><small id="usage-month-sub"></small></div>
+      </div>
+      <div class="kv"><span>今月の呼び出し回数</span><b id="usage-calls">-</b></div>
+      <div class="kv"><span>今月のトークン（入力 / 出力）</span><b id="usage-tokens">-</b></div>
+      <div class="kv"><span>今月のキャッシュ（書込 / 読込）</span><b id="usage-cache">-</b></div>
+      <div class="kv"><span>キャッシュ利用率</span><b id="usage-hit">-</b></div>
+      <div class="kv"><span>回答 1 件あたり</span><b id="usage-per">-</b></div>
+      <h4 class="usage-h">直近 30 日の費用</h4>
+      <div id="usage-chart" class="usage-chart" role="img" aria-label="日別の推定費用"></div>
+      <div class="usage-axis"><span id="usage-axis-from"></span><span id="usage-axis-max"></span><span id="usage-axis-to"></span></div>
+      <h4 class="usage-h">モデル別（直近 30 日）</h4>
+      <table class="ticket-table usage-table">
+        <thead><tr><th>モデル</th><th>回数</th><th>入力</th><th>出力</th><th>費用</th></tr></thead>
+        <tbody id="usage-models"></tbody>
+      </table>
+      <p class="muted">トークン数は API の応答から記録し、記録時点の単価で計算しています。価格改定・回答中の切断（推定で記録）・中継サーバーの独自料金などで Anthropic の請求額とは差が出ることがあります。正確な金額は Anthropic Console で確認してください。</p>
+    </div>
+  </section>
+
+  <!-- 有人対応のメール通知（v13） -->
+  <section id="tab-notify" class="tab-body" hidden>
+    <div class="block settings-block" id="notify-block">
+      <h3>有人対応のメール通知</h3>
+      <div id="ntf-warn" class="test-result info" hidden></div>
+      <div class="kv"><span>送信サーバー</span><b id="ntf-smtp">-</b></div>
+      <div class="kv"><span>送信元</span><b id="ntf-from">-</b></div>
+      <div class="kv"><span>通知の間隔・上限</span><b id="ntf-limits">-</b></div>
+      <label class="toggle ntf-toggle"><input type="checkbox" id="ntf-enabled"> 有人対応になったら管理者にメールで知らせる</label>
+      <label class="field-label" for="ntf-to">通知先メールアドレス <span class="muted" id="ntf-to-note">（1 行に 1 件）</span></label>
+      <textarea id="ntf-to" rows="4" spellcheck="false" autocomplete="off" placeholder="admin@example.com"></textarea>
+      <div id="ntf-result" class="test-result" hidden></div>
+      <div class="dialog-actions">
+        <span class="spacer"></span>
+        <button id="ntf-test" type="button">テストメール送信</button>
+        <button id="ntf-save" type="button" class="primary">保存</button>
+      </div>
+      <h4 class="usage-h">最近の送信</h4>
+      <table class="ticket-table usage-table ntf-table">
+        <thead><tr><th>日時</th><th>内容</th><th>状態</th></tr></thead>
+        <tbody id="ntf-recent"></tbody>
+      </table>
+      <p class="muted">お客様への対応は変わりません（これまでどおりお問い合わせフォームをご案内し、お客様にはメールを送りません）。通知メールには会話の本文やお客様のメールアドレスは含めず、理由・受付番号・管理画面へのリンクだけを送ります。宛先を変更すると、変更前の宛先にもお知らせします。送信サーバー・アカウント・パスワードはサーバーの環境変数で管理します。</p>
     </div>
   </section>
 

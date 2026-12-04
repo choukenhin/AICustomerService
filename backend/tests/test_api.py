@@ -23,6 +23,9 @@ os.environ.setdefault("ADMIN_PASSWORD", "test-admin-pass")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-0123456789")
 os.environ["ANTHROPIC_API_KEY"] = ""          # AI は無効 → ルール経路のみ
 os.environ["APP_ENV"] = "development"
+# 開発者の backend/.env に SMTP が設定されていても、テストでは本物のメールを送らない（.env は既存の環境変数を上書きしない）
+for _k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "NOTIFY_EMAIL_FROM", "NOTIFY_EMAIL_TO", "PUBLIC_BASE_URL", "LLM_PRICES_JSON"):
+    os.environ[_k] = ""
 
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -1090,7 +1093,7 @@ def test_kb_gaps_ai_topics(client, monkeypatch):
     assert client.post("/api/admin/kb-gaps/topics", json={}).status_code == 400     # AI 未接続
     sent = {}
 
-    def fake_claude(key, base, system, messages, max_tokens=1024):
+    def fake_claude(key, base, system, messages, max_tokens=1024, purpose="test"):
         sent["prompt"] = messages[0]["content"]
         # 質問は件数順・同じ文は 1 回だけ。駐車場 2 件とペットを「来店」にまとめる
         lines = sent["prompt"].splitlines()
@@ -1119,7 +1122,7 @@ def test_kb_gaps_ai_masks_email(client, monkeypatch):
     _turn(client, sid, "taro@example.com に連絡してもらえますか")
     sent = {}
     monkeypatch.setattr(main, "current_api_key", lambda: "sk-test")
-    monkeypatch.setattr(main, "call_claude", lambda k, b, s, m, max_tokens=1024: sent.setdefault("p", m[0]["content"]) and '{"groups":[{"topic":"連絡","ids":[1]}]}')
+    monkeypatch.setattr(main, "call_claude", lambda k, b, s, m, max_tokens=1024, purpose="test": sent.setdefault("p", m[0]["content"]) and '{"groups":[{"topic":"連絡","ids":[1]}]}')
     client.post("/api/admin/kb-gaps/topics", json={})
     assert "p" in sent and "taro@example.com" not in sent["p"] and main.EMAIL_MASK in sent["p"]
 
@@ -1243,3 +1246,305 @@ def test_b11_duplicate_ticket_id_is_renumbered(client, monkeypatch):
     items = client.get("/api/admin/tickets").json()["items"]
     assert len(items) == 2 and len({t["id"] for t in items}) == 2
     assert {t["session_id"] for t in items} == {s1, s2}
+
+
+# ---------- v12：トークン使用量・推定費用 ----------
+
+import llm_usage  # noqa: E402
+
+_U = {"input_tokens": 1000, "output_tokens": 200, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 9000}
+
+
+def _usage_rows():
+    with main.db() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM llm_usage ORDER BY id")]
+
+
+def test_v12_usage_dict_and_cost():
+    u = llm_usage.usage_dict(_U)
+    assert u == {"input_tokens": 1000, "output_tokens": 200, "cache_write": 0, "cache_read": 9000}
+    obj = type("U", (), {"input_tokens": 5, "output_tokens": 7, "cache_creation_input_tokens": None})()
+    assert llm_usage.usage_dict(obj) == {"input_tokens": 5, "output_tokens": 7, "cache_write": 0, "cache_read": 0}
+    assert llm_usage.usage_dict(None) is None and llm_usage.usage_dict({}) is None
+    # Haiku 5.5：入力 1000×0.10 + 出力 200×0.50 + キャッシュ読込 9000×0.01（/100 万）
+    assert llm_usage.cost_usd("claude-haiku-5-5", u) == pytest.approx((100 + 100 + 90) / 1e6)
+    assert llm_usage.cost_usd("unknown-model", u) is None
+    # プロンプトが 10 万トークンを超えると長文の単価になる
+    big = {"input_tokens": 100_001, "output_tokens": 0, "cache_write": 0, "cache_read": 0}
+    assert llm_usage.cost_usd("claude-haiku-5-5", big) == pytest.approx(100_001 * 0.50 / 1e6)
+    w = {"input_tokens": 0, "output_tokens": 0, "cache_write": 1_000_000, "cache_read": 0}
+    assert llm_usage.cost_usd("claude-sonnet-5-5", w) == pytest.approx(2.50)
+
+
+def test_v12_price_override_env(monkeypatch):
+    saved = dict(llm_usage.PRICES)
+    try:
+        monkeypatch.setenv("LLM_PRICES_JSON", '{"my-proxy-model": {"input": 1, "output": 2, "cache_write": 0, "cache_read": 0}}')
+        llm_usage._load_price_overrides()
+        assert llm_usage.cost_usd("my-proxy-model", {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+                                                      "cache_write": 0, "cache_read": 0}) == pytest.approx(3)
+        monkeypatch.setenv("LLM_PRICES_JSON", '{"bad": {"input": 1}}')   # 不正な値は無視（既定のまま）
+        llm_usage._load_price_overrides()
+        assert "bad" not in llm_usage.PRICES
+        monkeypatch.setenv("LLM_PRICES_JSON", "not json")
+        llm_usage._load_price_overrides()
+    finally:
+        llm_usage.PRICES.clear()
+        llm_usage.PRICES.update(saved)
+
+
+def test_v12_turn_records_usage_and_truncated_not_solved(client, monkeypatch):
+    _llm_spy(monkeypatch, [], {"text": "途中", "raw": "途中", "trace": [], "model": "claude-haiku-5-5",
+                               "usage": llm_usage.usage_dict(_U), "truncated": True})
+    sid = _new_session(client)
+    r = _turn(client, sid, "よくわからない曖昧な質問です")
+    assert r["source"] == "llm" and r["solved"] is False        # 文字数の上限で切れた回答は解決に数えない
+    rows = _usage_rows()
+    assert len(rows) == 1
+    assert rows[0]["purpose"] == "answer" and rows[0]["session_id"] == sid and rows[0]["estimated"] == 0
+    assert rows[0]["cache_read"] == 9000 and rows[0]["cost_usd"] == pytest.approx(290 / 1e6)
+
+
+def test_v12_turn_without_usage_records_nothing(client, monkeypatch):
+    _llm_spy(monkeypatch, [])
+    _turn(client, _new_session(client), "よくわからない曖昧な質問です")
+    assert _usage_rows() == []
+
+
+def test_v12_stream_records_usage_and_truncated(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    def _fake(h, s, info=None):
+        info["usage"] = llm_usage.usage_dict(_U)
+        info["truncated"] = True
+        return iter(["途中まで"])
+    monkeypatch.setattr(main, "_stream_llm", _fake)
+    sid = _new_session(client)
+    r = _stream(client, sid, "よくわからない曖昧な質問です")
+    assert r["source"] == "llm" and r["solved"] is False
+    rows = _usage_rows()
+    assert len(rows) == 1 and rows[0]["output_tokens"] == 200
+    assert rows[0]["model"] in (main.agent.model_for(False), main.agent.model_for(True))
+
+
+def test_v12_stream_disconnect_records_estimate(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_stream_llm", lambda h, s, info=None: iter(["駐車場は", "ございません", "。以上"]))
+    sid = _new_session(client)
+    model = main.agent.model_for(False)
+    with main.db() as conn:          # 入力側は同じモデルの直近の記録から推定する
+        llm_usage.record(conn, "answer", main.agent.model_for(True), llm_usage.usage_dict(_U))
+        llm_usage.record(conn, "answer", model, llm_usage.usage_dict(_U))
+    pending, verified, history = main._load_turn_state(sid)
+    gen = main._stream_turn(sid, "駐車場はありますか？", type("R", (), {"client": None})(),
+                            pending, verified, history, lambda o: o)
+    next(gen); next(gen)
+    gen.close()
+    est = [r for r in _usage_rows() if r["estimated"]]
+    assert len(est) == 1
+    assert est[0]["output_tokens"] == len("駐車場はございません") and est[0]["input_tokens"] == 1000
+    assert est[0]["cache_read"] == 9000 and est[0]["session_id"] == sid
+
+
+def test_v12_call_claude_records_purpose(client, monkeypatch):
+    class _Msgs:
+        def create(self, **kw):
+            return type("R", (), {"stop_reason": "end_turn", "usage": _U,
+                                  "content": [type("B", (), {"type": "text", "text": "OK"})()]})()
+    monkeypatch.setattr(main.anthropic, "Anthropic", lambda **kw: type("C", (), {"messages": _Msgs()})())
+    assert main.call_claude("k", "", None, [{"role": "user", "content": "hi"}], purpose="classify") == "OK"
+    rows = _usage_rows()
+    assert len(rows) == 1 and rows[0]["purpose"] == "classify" and rows[0]["model"] == main.MODEL
+
+
+def test_v12_admin_usage_summary_and_purge(client):
+    import time as _t
+    now = _t.time()
+    with main.db() as conn:
+        llm_usage.record(conn, "answer", "claude-haiku-5-5", llm_usage.usage_dict(_U), session_id="s1")
+        llm_usage.record(conn, "test", "claude-haiku-5-5", llm_usage.usage_dict(_U))
+        llm_usage.record(conn, "answer", "other-model", llm_usage.usage_dict(_U))
+        conn.execute("INSERT INTO llm_usage(created_at, day, purpose, model) VALUES(?, '2000-01-01', 'answer', 'm')",
+                     (now - (llm_usage.KEEP_DAYS + 1) * 86400,))
+    assert client.get("/api/admin/llm-usage").status_code == 401       # 管理者のみ
+    _login(client)
+    d = client.get("/api/admin/llm-usage?days=7").json()
+    assert d["today"]["calls"] == 3 and d["today"]["answers"] == 2 and d["today"]["unpriced"] == 1
+    assert d["today"]["cost_usd"] == pytest.approx(2 * 290 / 1e6)
+    assert d["today"]["cost_per_answer_usd"] == pytest.approx(290 / 1e6 / 2)
+    assert d["today"]["cache_hit_rate"] == pytest.approx(0.9)
+    assert len(d["daily"]) == 7 and d["daily"][-1]["calls"] == 3 and d["daily"][0]["calls"] == 0
+    assert {m["model"] for m in d["by_model"]} == {"claude-haiku-5-5", "other-model"}
+    assert {p["purpose"] for p in d["by_purpose"]} == {"answer", "test"}
+    assert d["current_model"] == main.MODEL and "jpy_rate" not in d
+    assert len(client.get("/api/admin/llm-usage?days=9999").json()["daily"]) == 90
+    with main.db() as conn:
+        llm_usage.purge(conn, now)     # 起動時の保存期限処理（別スレッド）が先に消すこともあるので件数ではなく残りを見る
+        assert conn.execute("SELECT COUNT(*) FROM llm_usage WHERE day = '2000-01-01'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM llm_usage").fetchone()[0] == 3
+
+
+# ---------- v13：有人対応の管理者メール通知 ----------
+
+import notify  # noqa: E402
+
+
+@pytest.fixture()
+def mail(client, monkeypatch):
+    """SMTP を設定済みにして、実際には送らず送信内容を記録する。"""
+    sent = []
+    monkeypatch.setattr(notify, "SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(notify, "NOTIFY_EMAIL_FROM", "notify@example.com")
+    monkeypatch.setattr(notify, "PUBLIC_BASE_URL", "https://support.example.com")
+    monkeypatch.setattr(notify, "NOTIFY_EMAIL_TO", "boss@example.com")
+    monkeypatch.setattr(notify, "send_mail", lambda to, subject, body: sent.append((to, subject, body)))
+    monkeypatch.setattr(notify, "wake", lambda: None)     # 裏のスレッドではなくテストから送る
+    return sent
+
+
+def _send_due():
+    return notify.process_due(main.db, now=main.time.time() + 1)
+
+
+def _notifications():
+    with main.db() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM notifications ORDER BY id")]
+
+
+def test_v13_no_smtp_keeps_original_behavior(client):
+    # SMTP 未設定（既定）：これまでどおり。チケットは作られ、通知は積まれない
+    sid = _new_session(client)
+    r = _turn(client, sid, "届いた商品が不良品でした")
+    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]
+    _login(client)
+    assert client.get("/api/admin/tickets").json()["items"]
+    assert _notifications() == []
+
+
+def test_v13_handover_mail_queued_and_sent(client, mail):
+    sid = _new_session(client)
+    r = _turn(client, sid, "届いた商品が不良品でした my mail is tanaka@example.com")
+    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]     # お客様への対応は変わらない
+    assert len(_notifications()) == 1 and mail == []                        # 回答時は積むだけ
+    assert _send_due() == 1
+    to, subject, body = mail[0]
+    assert to == ["boss@example.com"] and "返品・クレーム" in subject
+    assert f"https://support.example.com/admin?session={sid}" in body
+    assert "tanaka@example.com" not in body and "不良品" not in body          # 個人情報・本文は入れない
+    assert _notifications()[0]["status"] == "sent"
+    assert _send_due() == 0                                                  # 二重送信しない
+
+
+def test_v13_no_mail_for_normal_answer(client, mail):
+    _turn(client, _new_session(client), "送料はいくらですか")
+    assert _notifications() == []
+
+
+def test_v13_stream_handover_also_notifies(client, mail):
+    sid = _new_session(client)
+    assert _stream(client, sid, "担当者と話したい")["handover"] is True
+    assert [n["kind"] for n in _notifications()] == ["handover"]
+
+
+def test_v13_throttle_same_session_and_daily_limit(client, mail, monkeypatch):
+    sid = _new_session(client)
+    _turn(client, sid, "担当者と話したい")
+    _turn(client, sid, "届いた商品が不良品でした")
+    assert len(_notifications()) == 1                    # 同じ会話は 30 分に 1 通
+    monkeypatch.setattr(notify, "NOTIFY_DAILY_LIMIT", 2)
+    _turn(client, _new_session(client), "担当者と話したい")
+    _turn(client, _new_session(client), "担当者と話したい")
+    assert len(_notifications()) == 2                    # 1 日の上限
+
+
+def test_v13_disabled_or_no_recipients(client, mail):
+    _login(client)
+    assert client.put("/api/admin/notify", json={"enabled": False, "recipients": ["boss@example.com"]}).status_code == 200
+    _turn(client, _new_session(client), "担当者と話したい")
+    assert [n["kind"] for n in _notifications()] == []
+    client.put("/api/admin/notify", json={"enabled": True, "recipients": []})
+    _turn(client, _new_session(client), "担当者と話したい")
+    assert [n["kind"] for n in _notifications() if n["kind"] == "handover"] == []
+
+
+def test_v13_send_failure_retries_then_fails_without_breaking_turn(client, mail, monkeypatch):
+    import smtplib
+    def _boom(to, subject, body):
+        raise smtplib.SMTPAuthenticationError(535, b"bad")
+    monkeypatch.setattr(notify, "send_mail", _boom)
+    r = _turn(client, _new_session(client), "担当者と話したい")
+    assert r["handover"] is True
+    now = main.time.time()
+    for i in range(notify.MAX_ATTEMPTS):
+        notify.process_due(main.db, now=now + 1 + i * 1000)
+    n = _notifications()[0]
+    assert n["status"] == "failed" and n["attempts"] == notify.MAX_ATTEMPTS and "認証" in n["last_error"]
+
+
+def test_v13_queue_error_does_not_break_turn(client, mail, monkeypatch):
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(notify, "queue_handover", _boom)
+    r = _turn(client, _new_session(client), "担当者と話したい")
+    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]
+
+
+def test_v13_admin_notify_settings(client, mail):
+    assert client.get("/api/admin/notify").status_code == 401
+    _login(client)
+    v = client.get("/api/admin/notify").json()
+    assert v["smtp_configured"] and v["recipients"] == ["boss@example.com"] and v["recipients_source"] == "env"
+    assert "password" not in json.dumps(v).lower()
+    # 不正なアドレス・多すぎる宛先は拒否
+    assert client.put("/api/admin/notify", json={"recipients": ["not-an-email"]}).status_code == 400
+    assert client.put("/api/admin/notify", json={"recipients": ["a@x.jp\r\nBcc: evil@x.jp"]}).status_code == 400
+    assert client.put("/api/admin/notify",
+                      json={"recipients": [f"u{i}@example.com" for i in range(11)]}).status_code == 400
+    v = client.put("/api/admin/notify", json={"enabled": True,
+                                              "recipients": ["a@example.com", "A@example.com", "b@example.com"]}).json()
+    assert v["recipients"] == ["a@example.com", "b@example.com"] and v["recipients_source"] == "db"
+    # 宛先を変えたら変更前の宛先に知らせる
+    changed = [n for n in _notifications() if n["kind"] == "recipients_changed"]
+    assert len(changed) == 1 and json.loads(changed[0]["recipients"]) == ["boss@example.com"]
+    _send_due()
+    assert mail[-1][0] == ["boss@example.com"] and "a@example.com" in mail[-1][2]
+    # 同じ宛先で保存し直しても知らせない
+    client.put("/api/admin/notify", json={"enabled": False, "recipients": ["a@example.com", "b@example.com"]})
+    assert len([n for n in _notifications() if n["kind"] == "recipients_changed"]) == 1
+    assert client.get("/api/admin/notify").json()["recent"][0]["status"] == "sent"
+
+
+def test_v13_test_mail(client, mail, monkeypatch):
+    _login(client)
+    r = client.post("/api/admin/notify/test", json={"recipients": ["t@example.com"]})
+    assert r.status_code == 200 and mail[-1][0] == ["t@example.com"]
+    assert client.post("/api/admin/notify/test", json={"recipients": ["bad"]}).status_code == 400
+    import smtplib
+    def _boom(to, subject, body):
+        raise smtplib.SMTPAuthenticationError(535, b"bad")
+    monkeypatch.setattr(notify, "send_mail", _boom)
+    r = client.post("/api/admin/notify/test", json={})
+    assert r.status_code == 502 and "認証" in r.json()["detail"]
+    monkeypatch.setattr(notify, "SMTP_HOST", "")
+    assert client.post("/api/admin/notify/test", json={}).status_code == 400
+
+
+def test_v13_parse_recipients_and_purge(client):
+    assert notify.parse_recipients("a@example.com, b@example.com\nc@example.co.jp") == \
+        ["a@example.com", "b@example.com", "c@example.co.jp"]
+    for bad in ("a@", "@x.jp", "a@x", "a b@x.jp", "a@-x.jp"):
+        with pytest.raises(ValueError):
+            notify.parse_recipients([bad])
+    with main.db() as conn:
+        notify.enqueue(conn, "handover", ["a@example.com"], "s", "b", now=1.0)
+        notify.purge(conn)
+        assert conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
+
+
+def test_v13_admin_session_link_survives_login(client):
+    r = client.get("/admin?session=20261204-1-abc", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/admin/login?session=20261204-1-abc"
+    r = client.get("/admin?session=<script>", follow_redirects=False)
+    assert r.headers["location"] == "/admin/login"                       # 不正な値は引き継がない
+    _login(client)
+    r = client.get("/admin/login?session=20261204-1-abc", follow_redirects=False)
+    assert r.headers["location"] == "/admin?session=20261204-1-abc"
