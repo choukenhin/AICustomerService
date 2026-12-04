@@ -30,6 +30,11 @@ import anthropic
 MODEL = "claude-haiku-5-5"
 MODEL_SIMPLE = "claude-haiku-5-5"
 
+
+def model_for(simple: bool) -> str:
+    """FAQ に一致した質問（simple）は MODEL_SIMPLE、それ以外は MODEL（#14。分けるかどうかは TODO #51）。"""
+    return MODEL_SIMPLE if simple else MODEL
+
 REFUSAL_REPLY = ("申し訳ございません。このご質問にはお答えできません。"
                  "お手数ですが、お問い合わせフォームからご連絡ください。")
 
@@ -57,6 +62,14 @@ def _link(m: re.Match) -> str:
     while url and url[-1] in _URL_TRAIL:
         url, tail = url[:-1], url[-1] + tail
     return _a(url, url) + tail
+
+
+def response_text(resp) -> tuple[str, bool]:
+    """Messages API の応答から (本文, 回答拒否か) を取り出す。拒否なら定型文（v5 #6）。
+    非ストリーミングの回答（Agent.reply）と管理画面の AI 呼び出し（main.call_claude）で共用する。"""
+    if getattr(resp, "stop_reason", None) == "refusal":
+        return REFUSAL_REPLY, True
+    return "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip(), False
 
 
 def render_llm_text(text: str) -> str:
@@ -94,33 +107,28 @@ def trim_history(history: list[dict], limit: int = HISTORY_MAX_MESSAGES) -> list
 # ============================================================
 
 class Agent:
-    def __init__(self, client: anthropic.Anthropic, system_prompt: str, engine, *, simple: bool = False):
+    def __init__(self, client: anthropic.Anthropic, system_prompt: str, *, simple: bool = False):
         self.client = client
         self.system_prompt = system_prompt
-        self.engine = engine
-        self.model = MODEL_SIMPLE if simple else MODEL
+        self.model = model_for(simple)
 
-    def _system(self):
-        # ナレッジベースを system に入れ、プロンプトキャッシュを有効化する
-        return [{"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}]
+    def _params(self, history: list[dict]) -> dict:
+        """reply と stream_reply で共通の呼び出しパラメータ。"""
+        return {
+            "model": self.model,
+            "max_tokens": 1024,
+            # ナレッジベースを system に入れ、プロンプトキャッシュを有効化する
+            "system": [{"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}],
+            "messages": trim_history(history),
+            "output_config": {"effort": "low"},
+        }
 
     def reply(self, history: list[dict]) -> dict:
         """非ストリーミングで 1 ターン回答する。Returns: {text(HTML), raw, trace, model, refusal}。
 
         v5 #6：refusal（回答拒否）を返し、呼び出し側が「解決」に数えないようにする。
         """
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=1024,
-            system=self._system(),
-            messages=trim_history(history),
-            output_config={"effort": "low"},
-        )
-        refusal = getattr(resp, "stop_reason", None) == "refusal"
-        if refusal:
-            raw = REFUSAL_REPLY
-        else:
-            raw = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
+        raw, refusal = response_text(self.client.messages.create(**self._params(history)))
         trace = [{"step": "AI モデル", "detail": f"{self.model} が回答（ナレッジ付き）"
                   + ("・回答拒否" if refusal else "")}]
         return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal}
@@ -130,13 +138,7 @@ class Agent:
 
         v5 #6：info を渡すと、終了後に info["refusal"]（回答拒否だったか）を設定する。
         """
-        with self.client.messages.stream(
-            model=self.model,
-            max_tokens=1024,
-            system=self._system(),
-            messages=trim_history(history),
-            output_config={"effort": "low"},
-        ) as stream:
+        with self.client.messages.stream(**self._params(history)) as stream:
             for text in stream.text_stream:
                 if text:
                     yield text

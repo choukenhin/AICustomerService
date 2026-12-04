@@ -35,7 +35,7 @@ from typing import Any, Literal, Optional
 
 import anthropic
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -695,9 +695,7 @@ def call_claude(api_key: str, base_url: str, system: Any, messages: list[dict], 
     except anthropic.APIConnectionError:
         raise HTTPException(502, "AI モデルの API に接続できません（プロキシが必要か、エンドポイントが誤っている可能性があります）")
 
-    if resp.stop_reason == "refusal":
-        return agent.REFUSAL_REPLY
-    return "".join(b.text for b in resp.content if b.type == "text").strip()
+    return agent.response_text(resp)[0]
 
 
 # ============================================================
@@ -870,7 +868,6 @@ def _llm_client() -> anthropic.Anthropic:
         return c
 
 
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 EMAIL_MASK = "［メールアドレス省略］"
 
 
@@ -880,12 +877,12 @@ def _mask_for_llm(history: list[dict]) -> list[dict]:
     本人確認でお客様が入力したメールアドレスや、デモ用ヒントのアドレスは回答に不要なので、
     外部サービス（Claude）へ送らない。DB の記録はそのまま。
     """
-    return [{**m, "content": _EMAIL_RE.sub(EMAIL_MASK, m["content"])} for m in history]
+    return [{**m, "content": engine.mask_emails(m["content"], EMAIL_MASK)} for m in history]
 
 
 def _run_llm(history: list[dict], simple: bool) -> dict:
     """AI で 1 ターン回答する（非ストリーミング）。失敗時は例外を送出。"""
-    ag = agent.Agent(_llm_client(), kb_system_prompt(), get_engine(), simple=simple)
+    ag = agent.Agent(_llm_client(), kb_system_prompt(), simple=simple)
     return ag.reply(history)
 
 
@@ -912,35 +909,14 @@ def turn(sid: str, body: TurnIn, request: Request):
         # AI を使わない（使えない）ときの回答元。FAQ・商品の兜底回答なら「ナレッジベース」
         source = _fallback_source(res)
         llm_raw = None
-        if res["need_llm"] and current_api_key():
-            if not _llm_slots.acquire(blocking=False):      # v2 #3：同時 AI 呼び出し上限
-                _set_busy_reply(res)
-            else:
-                consumed = False
-                try:
-                    rate_limit(request, "llm", CHAT_RATE_PER_MIN)   # v2 #1：AI 呼び出しだけ厳しい枠
-                    consume_daily_llm_quota()                       # #4：成功見込みのときだけ消費
-                    consumed = True
-                    simple = res["intent"].get("type") == "faq"     # #14：FAQ は軽量モデル
-                    hist = _mask_for_llm(history + [{"role": "user", "content": text}])   # v5 #5
-                    llm = _run_llm(hist, simple)
-                    res["text"] = llm["text"]
-                    llm_raw = llm["raw"]
-                    source = "llm"
-                    res["trace"] = res["trace"][:-1] + llm["trace"] + res["trace"][-1:]
-                    res["solved"] = not llm.get("refusal")          # v5 #6：回答拒否は解決に数えない
-                except HTTPException as e:
-                    # v3 #1：実際に消費したときだけ戻す（上限超過・レート制限で戻すと上限が効かなくなる）
-                    if consumed:
-                        refund_daily_llm_quota()
-                    if e.status_code == 429:
-                        _add_llm_unavailable_note(res, str(e.detail))   # v5 #7：兜底回答は残す
-                except Exception as e:
-                    if consumed:
-                        refund_daily_llm_quota()
-                    _log_llm_failure(e)                              # v3 #4：黙って握りつぶさない
-                finally:
-                    _llm_slots.release()
+        with _llm_guard(request, res) as use_llm:
+            if use_llm:
+                llm = _run_llm(_llm_history(history, text), _is_simple(res))
+                res["text"] = llm["text"]
+                llm_raw = llm["raw"]
+                source = "llm"
+                _insert_trace(res, llm["trace"])
+                res["solved"] = not llm.get("refusal")          # v5 #6：回答拒否は解決に数えない
 
         bot_id = _persist_turn(sid, text, res, source, llm_raw, new_pending, verified)
     return {"reply": res["text"], "quick": res.get("quick"), "handover": res["handover"],
@@ -951,6 +927,60 @@ def _fallback_source(res: dict) -> str:
     return "faq" if res["intent"].get("type") in ("faq", "product") else "rule"
 
 
+def _is_simple(res: dict) -> bool:
+    """#14：FAQ に一致した質問は軽量モデル（agent.MODEL_SIMPLE）で答える。"""
+    return res["intent"].get("type") == "faq"
+
+
+def _llm_history(history: list[dict], text: str) -> list[dict]:
+    """AI に送る会話履歴（今回の質問を足し、メールアドレスを伏せる。v5 #5）。"""
+    return _mask_for_llm(history + [{"role": "user", "content": text}])
+
+
+def _insert_trace(res: dict, steps: list[dict]) -> None:
+    """処理フローの最後のステップ（分類・保存）の手前に、AI のステップを差し込む。"""
+    res["trace"] = res["trace"][:-1] + steps + res["trace"][-1:]
+
+
+@contextmanager
+def _llm_guard(request: Request, res: dict):
+    """AI 呼び出しの前後処理（/turn と /turn/stream で共用）。with の値が True のときだけ AI を呼ぶ。
+
+    - AI を使わないターン・キー未設定 → False
+    - 同時 AI 呼び出しの上限（v2 #3）→ 混雑の注記を付けて False
+    - IP ごとの AI レート制限（v2 #1）・1 日の上限（#4）に掛かった → 理由を注記して False（v5 #7：兜底回答は残す）
+    - with の中で失敗 → 消費した 1 日の回数を戻し（v3 #1）、429 なら注記・それ以外の例外はログ（v3 #4）。
+      例外は外に出さない（ルールエンジンの回答で応答する）
+    - お客様の切断（GeneratorExit）は回数を戻さずにそのまま伝える（費用は発生している。bug B10）
+    """
+    if not (res["need_llm"] and current_api_key()):
+        yield False
+        return
+    if not _llm_slots.acquire(blocking=False):
+        _set_busy_reply(res)
+        yield False
+        return
+    try:
+        try:
+            rate_limit(request, "llm", CHAT_RATE_PER_MIN)
+            consume_daily_llm_quota()
+        except HTTPException as e:
+            _add_llm_unavailable_note(res, str(e.detail))
+            yield False
+            return
+        try:
+            yield True
+        except HTTPException as e:
+            refund_daily_llm_quota()
+            if e.status_code == 429:
+                _add_llm_unavailable_note(res, str(e.detail))
+        except Exception as e:
+            refund_daily_llm_quota()
+            _log_llm_failure(e)
+    finally:
+        _llm_slots.release()
+
+
 def _add_llm_unavailable_note(res: dict, note: str) -> None:
     """AI が使えないとき、ルールエンジンの兜底回答（公式 FAQ の原文・商品カード等）はそのまま残し、
     理由を注記して「有人対応」を選べるようにする（v5 #7：以前は兜底回答を捨ててエラー文だけを返していた）。"""
@@ -959,7 +989,7 @@ def _add_llm_unavailable_note(res: dict, note: str) -> None:
     if "有人対応" not in quick:
         quick.append("有人対応")
     res["quick"] = quick
-    res["trace"] = res["trace"][:-1] + [{"step": "AI モデル", "detail": "利用できず → ルール回答：" + note}] + res["trace"][-1:]
+    _insert_trace(res, [{"step": "AI モデル", "detail": "利用できず → ルール回答：" + note}])
 
 
 def _set_busy_reply(res: dict) -> None:
@@ -1079,7 +1109,6 @@ def turn_stream(sid: str, body: TurnIn, request: Request):
                 return
             yield from _stream_turn(sid, text, request, pending, verified, history, sse)
 
-    from fastapi.responses import StreamingResponse
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
@@ -1098,62 +1127,39 @@ def _stream_turn(sid, text, request, pending, verified, history, sse):
         state["persisted"] = True
         state["bot_id"] = _persist_turn(sid, text, res, state["source"], state["llm_raw"], new_pending, verified)
 
+    def use_llm_answer(raw: str, solved: bool, detail: str) -> None:
+        res["text"] = agent.render_llm_text(raw)
+        state["llm_raw"] = raw
+        state["source"] = "llm"
+        res["solved"] = solved
+        # v2 #4：ストリーミング回答も処理フローに AI ステップを記録する
+        _insert_trace(res, [{"step": "AI モデル（ストリーミング）", "detail": f"{model} が{detail}"}])
+
     try:
-        if res["need_llm"] and current_api_key() and _llm_slots.acquire(blocking=False):
-            consumed = False
-            acc: list[str] = []
-            simple = res["intent"].get("type") == "faq"
-            try:
-                rate_limit(request, "llm", CHAT_RATE_PER_MIN)   # v2 #1
-                consume_daily_llm_quota()
-                consumed = True
-                hist = _mask_for_llm(history + [{"role": "user", "content": text}])   # v5 #5
+        with _llm_guard(request, res) as use_llm:
+            if use_llm:
+                simple = _is_simple(res)
+                model = agent.model_for(simple)
+                acc: list[str] = []
                 info: dict = {}
-                for chunk in _stream_llm(hist, simple, info):
-                    acc.append(chunk)
-                    yield sse({"type": "delta", "text": chunk})
+                try:
+                    for chunk in _stream_llm(_llm_history(history, text), simple, info):
+                        acc.append(chunk)
+                        yield sse({"type": "delta", "text": chunk})
+                except GeneratorExit:
+                    # bug B10：AI の回答中にお客様が画面を閉じた。費用は発生しているので、
+                    # 途中まで生成された AI の回答を AI 回答として保存する（以前はルール回答として保存され、記録と食い違っていた）
+                    partial = "".join(acc).strip()
+                    if partial:
+                        use_llm_answer(partial, False, "回答中にお客様が切断（途中まで保存）")
+                    raise
                 raw = "".join(acc).strip()
                 refusal = bool(info.get("refusal"))
                 if refusal:
                     raw = agent.REFUSAL_REPLY        # 拒否時は本文が空のことがある → 定型文で案内
                 elif not raw:
                     raise RuntimeError("AI の回答が空でした")   # 兜底回答に切り替える
-                res["text"] = agent.render_llm_text(raw)
-                state["llm_raw"] = raw
-                state["source"] = "llm"
-                res["solved"] = not refusal                  # v5 #6：回答拒否は解決に数えない
-                # v2 #4：ストリーミング回答も処理フローに AI ステップを記録する
-                model = agent.MODEL_SIMPLE if simple else agent.MODEL
-                res["trace"] = res["trace"][:-1] + [
-                    {"step": "AI モデル（ストリーミング）", "detail": f"{model} が回答"}
-                ] + res["trace"][-1:]
-            except GeneratorExit:
-                # bug B10：AI の回答中にお客様が画面を閉じた。費用は発生しているので、
-                # 途中まで生成された AI の回答を AI 回答として保存する（以前はルール回答として保存され、記録と食い違っていた）
-                partial = "".join(acc).strip()
-                if partial:
-                    res["text"] = agent.render_llm_text(partial)
-                    state["llm_raw"] = partial
-                    state["source"] = "llm"
-                    res["solved"] = False
-                    model = agent.MODEL_SIMPLE if simple else agent.MODEL
-                    res["trace"] = res["trace"][:-1] + [
-                        {"step": "AI モデル（ストリーミング）", "detail": f"{model} が回答中にお客様が切断（途中まで保存）"}
-                    ] + res["trace"][-1:]
-                raise
-            except HTTPException as e:
-                if consumed:                                 # v3 #1：消費した分だけ戻す
-                    refund_daily_llm_quota()
-                if e.status_code == 429:
-                    _add_llm_unavailable_note(res, str(e.detail))   # v5 #7
-            except Exception as e:
-                if consumed:
-                    refund_daily_llm_quota()
-                _log_llm_failure(e)                          # v3 #4
-            finally:
-                _llm_slots.release()
-        elif res["need_llm"] and current_api_key():
-            _set_busy_reply(res)                             # v2 #3：空きが無い → AI を使わず即応答
+                use_llm_answer(raw, not refusal, "回答")      # v5 #6：回答拒否は解決に数えない
 
         finalize()
         yield sse({"type": "done", "reply": res["text"], "quick": res.get("quick"),
@@ -1170,7 +1176,7 @@ def _stream_turn(sid, text, request, pending, verified, history, sse):
 
 def _stream_llm(history: list[dict], simple: bool, info: Optional[dict] = None):
     """AI の回答をトークン単位で yield する（#13）。info["refusal"] に回答拒否かを設定する（v5 #6）。"""
-    ag = agent.Agent(_llm_client(), kb_system_prompt(), get_engine(), simple=simple)
+    ag = agent.Agent(_llm_client(), kb_system_prompt(), simple=simple)
     yield from ag.stream_reply(history, info)
 
 
@@ -1551,7 +1557,7 @@ def classify_kb_gaps(body: GapTopicsIn, request: Request):
         return {"ok": True, "classified": 0, "topics": len(_gap_topics())}
     consume_daily_llm_quota()
     try:
-        masked = [_EMAIL_RE.sub(EMAIL_MASK, q) for q in questions]          # メールアドレスは送らない（v5 #5）
+        masked = [engine.mask_emails(q, EMAIL_MASK) for q in questions]          # メールアドレスは送らない（v5 #5）
         text = call_claude(key, current_base_url(), kb_gaps.AI_SYSTEM,
                            [{"role": "user", "content": kb_gaps.ai_prompt(masked)}], max_tokens=4000)
         new = kb_gaps.parse_ai_topics(text, keys)

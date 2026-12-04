@@ -284,6 +284,41 @@ def _stream(client, sid, text):
     return [e for e in events if e["type"] == "done"][0]
 
 
+# ---------- 冗長コード整理：/turn と /turn/stream が同じ前後処理（_llm_guard）を通る ----------
+
+def test_stream_llm_failure_refunds_and_falls_back(client, monkeypatch, caplog):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    def _boom(h, s, info=None):
+        yield "途中"
+        raise RuntimeError("stream down")
+    monkeypatch.setattr(main, "_stream_llm", _boom)
+    sid = _new_session(client)
+    with caplog.at_level("WARNING", logger="ai-support"):
+        r = _stream(client, sid, "よくわからない曖昧な質問です")
+    assert r["source"] == "rule"                           # ルール回答に切り替わる
+    assert _llm_used_today() == 0                          # 失敗は数えない
+    assert "stream down" in caplog.text
+
+
+def test_stream_busy_and_daily_limit(client, monkeypatch):
+    import threading
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_stream_llm", lambda h, s, info=None: iter(["AI"]))
+    sid = _new_session(client)
+    sem = threading.BoundedSemaphore(1)
+    sem.acquire()                                          # 同時呼び出しの空きを 0 にする
+    monkeypatch.setattr(main, "_llm_slots", sem)
+    r = _stream(client, sid, "よくわからない曖昧な質問です")
+    assert r["source"] == "rule" and "混み合" in r["reply"]
+    monkeypatch.setattr(main, "_llm_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(main, "LLM_DAILY_LIMIT", 1)
+    assert _stream(client, sid, "よくわからない曖昧な質問です")["source"] == "llm"
+    r = _stream(client, sid, "よくわからない曖昧な質問です")
+    assert r["source"] == "rule" and "上限" in r["reply"]
+    assert _llm_used_today() == 1
+    assert main._llm_slots.acquire(blocking=False)         # 枠は毎回返されている
+
+
 def test_stream_unknown_session_404(client):
     r = client.post("/api/sessions/nope/turn/stream", json={"text": "こんにちは"})
     assert r.status_code == 404

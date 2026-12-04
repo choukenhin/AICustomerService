@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS kb_manual (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_manual_target ON kb_manual(target_key) WHERE target_key IS NOT NULL;
 """
 
-KINDS = ("add", "override", "hide")
 MAX_ROWS = 500                 # 手動登録の上限（プロンプト肥大化・誤操作の防止）
 VERSION_KEY = "kb_version"     # settings：手動登録を変更するたびに +1（load_kb の再読み込みの合図）
 

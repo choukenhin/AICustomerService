@@ -21,8 +21,6 @@ import re
 import unicodedata
 from typing import Iterable, Optional
 
-REVIEW_STATUSES = ("resolved", "ignored")
-GAP_KINDS = ("bad", "unanswered")
 UNKNOWN_INTENT = "未識別"
 ANGER = "怒り"
 

@@ -171,12 +171,6 @@ a.btn {
   background: var(--card); padding: 6px 14px; border-radius: 8px;
 }
 a.btn:hover { border-color: var(--primary); }
-.banner {
-  margin: 12px 20px 0; padding: 10px 14px; border-radius: 10px; font-size: 13px;
-  background: color-mix(in srgb, var(--orange) 14%, transparent); color: var(--text);
-}
-.banner a { color: var(--primary); }
-.banner code { background: var(--card); padding: 1px 6px; border-radius: 4px; }
 
 /* スマートフォン */
 @media (max-width: 860px) {

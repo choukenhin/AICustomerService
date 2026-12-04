@@ -148,13 +148,19 @@ def number_attempt(text: str) -> Optional[str]:
     return None
 
 
-_EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+# 文中のメールアドレス。本人確認（extract_email）と、AI に送る前の伏せ字（main._mask_for_llm）で共用する
+EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
 
 
 def extract_email(text: str) -> Optional[str]:
     """文中のメールアドレス（最初の 1 つ）を返す。全角は半角にしてから探す（bug B2）。"""
-    m = _EMAIL_IN_TEXT.search(_nfkc(text))
+    m = EMAIL_IN_TEXT.search(_nfkc(text))
     return m.group(0) if m else None
+
+
+def mask_emails(text: str, mask: str) -> str:
+    """文中のメールアドレスを mask に置き換える。"""
+    return EMAIL_IN_TEXT.sub(mask, text)
 
 
 def order_no_from_attempt(text: str, *, force: bool = False) -> tuple[Optional[str], Optional[str]]:
@@ -892,9 +898,9 @@ class Engine:
                    else t(lang, "公式サイト FAQ より", "来自官网 FAQ"))
             return {"text": f'<div class="kb-q">Q：{escape(f["q"])}</div>{ans}'
                             f'<div class="kb-src">📖 {src}{" · " + escape(f["category"]) if f.get("category") else ""}</div>',
-                    "solved": True, "source": "faq"}
+                    "solved": True}
         return {"text": t(lang, "以下の商品が見つかりました。", "为您找到以下商品。") + self._product_cards(intent_info["products"]),
-                "solved": True, "source": "faq"}
+                "solved": True}
 
     # ---- ③ 要件：強制的に有人対応へ引き継ぐ判定と、分類 ----
     def _forced_route(self, text: str) -> Optional[str]:

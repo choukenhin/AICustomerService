@@ -81,7 +81,7 @@ class _Client:
 
 def test_agent_reply_renders_and_sanitizes():
     c = _Client(resp=_Resp("**送料**は無料です\n<img src=x onerror=alert(1)>"))
-    out = agent.Agent(c, "sys", None, simple=True).reply([{"role": "user", "content": "送料?"}])
+    out = agent.Agent(c, "sys", simple=True).reply([{"role": "user", "content": "送料?"}])
     assert "<b>送料</b>" in out["text"]          # 装飾は許可
     assert "&lt;img" in out["text"]               # 生 HTML は無害化
     assert out["model"] == agent.MODEL_SIMPLE     # FAQ は軽量モデル
@@ -89,7 +89,7 @@ def test_agent_reply_renders_and_sanitizes():
 
 def test_agent_reply_refusal():
     c = _Client(resp=_Resp("", stop_reason="refusal"))
-    out = agent.Agent(c, "sys", None).reply([{"role": "user", "content": "x"}])
+    out = agent.Agent(c, "sys").reply([{"role": "user", "content": "x"}])
     assert "お問い合わせフォーム" in out["raw"]   # 拒否時はお問い合わせフォームを案内
 
 
@@ -116,13 +116,13 @@ def test_agent_sends_trimmed_history():
     c = _Client()
     c.messages = _Spy()
     hist = [{"role": "assistant", "content": "a"}, {"role": "user", "content": "q"}]
-    agent.Agent(c, "sys", None).reply(hist)
+    agent.Agent(c, "sys").reply(hist)
     assert sent["messages"][0]["role"] == "user"
 
 
 def test_agent_stream_yields_tokens():
     c = _Client(chunks=["こん", "にち", "は"])
-    got = "".join(agent.Agent(c, "sys", None).stream_reply([{"role": "user", "content": "x"}]))
+    got = "".join(agent.Agent(c, "sys").stream_reply([{"role": "user", "content": "x"}]))
     assert got == "こんにちは"
 
 
@@ -130,9 +130,9 @@ def test_agent_stream_yields_tokens():
 
 def test_agent_reply_reports_refusal():
     c = _Client(resp=_Resp("", stop_reason="refusal"))
-    assert agent.Agent(c, "sys", None).reply([{"role": "user", "content": "x"}])["refusal"] is True
+    assert agent.Agent(c, "sys").reply([{"role": "user", "content": "x"}])["refusal"] is True
     c = _Client(resp=_Resp("ok"))
-    assert agent.Agent(c, "sys", None).reply([{"role": "user", "content": "x"}])["refusal"] is False
+    assert agent.Agent(c, "sys").reply([{"role": "user", "content": "x"}])["refusal"] is False
 
 
 def test_agent_stream_reports_refusal():
@@ -143,7 +143,7 @@ def test_agent_stream_reports_refusal():
     c = _Client()
     c.messages.stream = lambda **kw: _FinalStream([])
     info = {}
-    assert list(agent.Agent(c, "sys", None).stream_reply([{"role": "user", "content": "x"}], info)) == []
+    assert list(agent.Agent(c, "sys").stream_reply([{"role": "user", "content": "x"}], info)) == []
     assert info["refusal"] is True
 
 
