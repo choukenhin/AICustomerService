@@ -21,6 +21,8 @@
 | `SECRET_KEY` | （自動生成） | ログイン Cookie の署名鍵。未設定の場合は `backend/data/secret_key` に生成 |
 | `RETENTION_DAYS` | `90` | 会話ログの保存日数。`0` で削除しない（注文データは対象外） |
 | `SEED_DEMO_ORDERS` | 開発 `1` / 本番 `0` | `1` のとき、注文が 1 件も無い DB にデモ用の注文（100001〜100004）を起動時に 1 回だけ投入する |
+| `EMBED_ALLOWED_ORIGINS` | （なし） | お客様画面をチャットウィジェット（`js/widget.js`）として埋め込んでよい EC サイトのオリジン。空白・カンマ区切り（例：`https://iimono.co.jp https://www.iimono.co.jp`）。未設定なら自サイト内だけ。詳細は `widget.md` |
+| `SESSION_RESUME_MINUTES` | `30` | 再読み込み・ページ移動後に会話を復元できる時間（最後のやり取りからの分数）。`0` で復元しない |
 | `LLM_DAILY_LIMIT` | `2000` | AI 回答の 1 日あたり上限（全体）。`0` で無制限 |
 | `CHAT_RATE_PER_MIN` | `10` | AI 呼び出しの IP ごと 1 分あたり上限 |
 | `TURN_RATE_PER_MIN` | `40` | 1 ターン全体（ルール回答含む）の IP ごと 1 分あたり上限 |

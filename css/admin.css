@@ -84,6 +84,31 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 .kb-list summary { cursor: pointer; }
 .kb-list p { margin: 6px 0 0 4px; }
 .kb-list a { color: var(--primary); }
+/* v9：ナレッジの手動登録 */
+.kb-block-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.kb-block-head h3 { margin: 0; }
+.kb-block-head button, .kb-actions button { padding: 3px 10px; font-size: 12px; }
+.kb-actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 2px 4px; }
+.kb-list .off { opacity: .55; }
+.badge.red { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+#kb-dialog { width: min(640px, calc(100% - 32px)); }
+#kb-dialog textarea {
+  width: 100%; font: inherit; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); outline: none; resize: vertical;
+}
+#kb-dialog textarea:focus, #kb-dialog input:focus { border-color: var(--primary); }
+.kb-orig { margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: var(--bg); font-size: 13px; }
+.kb-orig p { margin: 4px 0 0; white-space: pre-wrap; }
+.kb-orig hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+.kb-orig { max-height: 220px; overflow-y: auto; }
+/* v10：👎 と評価された回答 */
+.msg.fb-bad .bubble { box-shadow: inset 3px 0 0 var(--red); }
+.kb-switch[hidden] { display: none; }
+.kb-switch { display: block; margin-top: 8px; font-size: 12.5px; color: var(--primary); text-decoration: none; }
+.kb-switch:hover { text-decoration: underline; }
+.meta-line .fb-fix { padding: 1px 8px; font-size: 11px; margin-left: 2px; }
+.kb-check { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 13px; }
+.kb-check input { width: auto; flex: none; margin: 0; }   /* style.css の dialog input（flex: 1・幅 100%）を打ち消す */
 .price { color: var(--red); }
 
 @media (max-width: 1200px) {
@@ -200,4 +225,29 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
   .rwd-cards tr { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); }
   .rwd-cards td { display: flex; gap: 10px; padding: 3px 0; border: 0; overflow-wrap: anywhere; }
   .rwd-cards td[data-label]::before { content: attr(data-label); flex: none; width: 6em; color: var(--muted); font-size: 12px; padding-top: 1px; }
+}
+/* v11：改善候補（👎・答えられなかった質問） */
+#gap-open-n { flex: none; align-self: center; white-space: nowrap; }
+.gap-filters { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.gap-filters .cat-filter { width: auto; flex: none; padding: 4px 6px; font-size: 12.5px; }
+.gap-list { display: flex; flex-direction: column; gap: 8px; max-height: 520px; overflow-y: auto; }
+.gap-item { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+.gap-item.off { opacity: .55; }
+.gap-label { font-size: 12px; font-weight: 600; color: var(--primary); margin-bottom: 2px; }
+.gap-q { display: flex; gap: 8px; align-items: baseline; }
+.gap-count { flex: none; min-width: 28px; text-align: center; font-size: 15px; color: var(--red); }
+.gap-text { font-weight: 600; word-break: break-word; }
+.gap-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 4px 0 2px; font-size: 12px; }
+.gap-item > .muted { font-size: 12.5px; margin-top: 2px; }
+.gap-item .kb-actions { margin-left: 0; }
+.meta-line .gap-act { padding: 1px 8px; font-size: 11px; margin-left: 2px; }
+.meta-line .gap-done .badge { opacity: .6; }
+.meta-line .gap-done { color: var(--muted); }
+.kb-sources { margin: 6px 0 0 4px; font-size: 12.5px; }
+.kb-sources a { margin-right: 4px; }
+.msg.flash .bubble { animation: gap-flash 1.6s ease-out 2; }
+@keyframes gap-flash { 30% { box-shadow: 0 0 0 3px var(--orange); } }
+@media (max-width: 860px) {
+  .gap-filters { justify-content: flex-start; }
+  #gap-block .kb-block-head { flex-direction: column; align-items: stretch; }
 }

@@ -35,7 +35,9 @@
 - 会話 ID は推測されにくいランダム値
 - ナレッジベース全体を返す API は管理 API のみ（公開 API はお客様画面に必要な店名だけを返す）
 - 本番では API ドキュメント画面（`/docs`）を非公開
-- Nginx でもセキュリティヘッダー（X-Frame-Options、X-Content-Type-Options など）を付与
+- Nginx でもセキュリティヘッダー（X-Content-Type-Options など）を付与
+- iframe への埋め込みは、お客様画面（`/`）だけを `EMBED_ALLOWED_ORIGINS` のサイトに許可（CSP `frame-ancestors`）。管理画面・API は `X-Frame-Options: DENY` と `frame-ancestors 'none'` で禁止（`widget.md`）
+- 会話の復元 API（`/api/sessions/{id}/history`）は推測できない会話 ID を知る本人だけが使え、最後のやり取りから 30 分（`SESSION_RESUME_MINUTES`）を過ぎると読めない。分析データは返さない。会話 ID はタブを閉じると消える `sessionStorage` に保存
 - アプリは専用ユーザーで実行し、書き込みはデータディレクトリのみに制限（systemd）
 
 ## 個人情報の取り扱い

@@ -90,6 +90,7 @@ backend/crawler.py ← https://iimono.co.jp/
 | `order_items` | `order_no`、`sku`（任意）、`name`、`unit_price`、`qty` | 注文明細。商品名・単価は注文時点の値を保存 |
 | `order_events` | `order_no`、`at`、`text` | 配送状況の履歴（「江東区倉庫より出荷」等） |
 | `products` | `sku`、`name`、`price`、`url`、`active` | 商品マスタ（注文明細の参照と管理画面の表示用。チャットの商品案内は引き続きナレッジベース） |
+| `kb_manual` | `kind`（add / override / hide）、`target_key`（取得 FAQ の質問文ハッシュ）、`target_q`、`category`、`q`、`a`、`enabled` | ナレッジの手動登録（v9）。knowledge.json とは別に保存し、読み込み時に合わせる。変更のたびに `settings.kb_version` を +1 |
 
 - 会話を削除すると、そのメッセージとチケットも削除されます
 - 保存期間（既定 90 日）を過ぎた会話は自動で削除されます。メッセージの無い会話（画面を開いただけ等）は作成から 1 日で削除されます
@@ -99,20 +100,25 @@ backend/crawler.py ← https://iimono.co.jp/
 ## ディレクトリ構成
 
 ```
-index.html              お客様画面
+index.html              お客様画面（/?embed=1 でチャットウィジェット用の表示）
+widget-demo.html        チャットウィジェットの動作確認用ダミー EC サイト（開発環境のみ /widget-demo）
 admin.html              管理画面
 admin-login.html        管理画面ログイン
 css/
   style.css             共通スタイル・お客様画面
   admin.css             管理画面
+  widget-demo.css       /widget-demo のダミー EC サイト
 js/
-  app.js                お客様画面（薄いクライアント。/turn を呼ぶだけ）
+  app.js                お客様画面（薄いクライアント。/turn を呼ぶだけ。会話の復元・埋め込み表示）
+  widget.js             EC サイトに置くチャットウィジェットのローダー（→ widget.md）
   admin.js              管理画面
   login.js              ログイン（CSP 対応のため外部化）
 backend/
   main.py               API・認証・レート制限・永続化・セキュリティヘッダ
   engine.py             対話エンジン（感情・意図・マルチターン・業務処理・分類）
   orders.py             注文・商品データ（テーブル定義・デモデータ・OrderRepo・取り込み）
+  kb_manual.py          ナレッジの手動登録（テーブル定義・取得分との合成 merge）
+  kb_gaps.py            改善候補（👎・答えられなかった質問）の判定・まとめ方・AI 分類の読み取り（v11）
   agent.py              Claude 呼び出し（ナレッジを根拠にした回答・ストリーミング）
   crawler.py            ナレッジベース用クローラー
   requirements.txt      Python の依存パッケージ

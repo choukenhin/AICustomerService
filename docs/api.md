@@ -14,6 +14,7 @@
 | POST | `/api/sessions/{id}/turn` | お客様の 1 メッセージを処理し返信を返す | IP ごと 1 分 40 回（AI 呼び出し時はさらに 1 分 10 回・1 日 2,000 回） |
 | POST | `/api/sessions/{id}/turn/stream` | 上記のストリーミング版（SSE） | 同上 |
 | POST | `/api/sessions/{id}/feedback` | 回答への評価を記録 | IP ごと 1 分 60 回 |
+| GET | `/api/sessions/{id}/history` | 会話の復元用に、表示する内容を返す | IP ごと 1 分 30 回 |
 
 > 対話処理はすべてサーバー側で行います。ブラウザは入力テキストを送るだけで、意図判定・業務処理・AI 呼び出し・返信 HTML の生成・ログ/チケットの保存はすべてバックエンドが行います（偽造・保存型 XSS の防止）。
 
@@ -65,6 +66,18 @@
 - `message_id` は `/turn` が返した bot メッセージ ID。`helpful` は true/false
 - 評価は満足度の集計に使われます。存在しない ID は `404`
 
+### GET /api/sessions/{id}/history
+再読み込み・EC サイト内のページ移動後に、表示中だった会話を描き直すために使います（チャットウィジェット・#28）。
+```json
+{ "messages": [
+  { "id": 41, "role": "user", "content": "送料はいくらですか？", "created_at": 1795640000.1 },
+  { "id": 42, "role": "bot", "content": "<div class=\"kb-q\">…</div>", "created_at": 1795640000.2, "solved": true, "feedback": null }
+] }
+```
+- `content` はお客様の入力なら原文（表示側でエスケープ）、bot ならサーバーが生成した返信 HTML
+- 分析データ（意図・処理フローなど）は返さない。直近 60 件まで
+- 最後のやり取りから `SESSION_RESUME_MINUTES` 分（既定 30 分）を過ぎた会話・存在しない会話は `404`
+
 ## 管理 API（要ログイン）
 
 ログインすると `admin_session` Cookie（HttpOnly・SameSite=Strict、有効期限 12 時間）が発行されます。未ログインの場合は `401` を返します。
@@ -77,9 +90,17 @@
 | PUT | `/api/admin/settings` | 設定の保存。`{"api_key": "...", "base_url": "..."}`（省略した項目は変更しない） |
 | DELETE | `/api/admin/settings` | API キーと API エンドポイントの削除 |
 | POST | `/api/admin/settings/test` | 接続テスト。新しいキーを渡すとそのキーで、省略すると現在のキーでテスト |
-| GET | `/api/admin/knowledge` | ナレッジベース全体（FAQ・商品・店舗情報） |
+| GET | `/api/admin/knowledge` | ナレッジベース全体（FAQ・商品・店舗情報）。取得分と手動登録を合わせた結果で、FAQ ごとに `source`（manual / crawl）、取得分には `key`、手動分には `manual_id` が付く。`manual` に追加・上書き・非表示の件数 |
+| GET | `/api/admin/knowledge/manual` | 手動登録の一覧。上書き・非表示の対象が取得分に見つからない行は `missing: true` |
+| POST | `/api/admin/knowledge/manual` | 手動登録。`{kind: "add", q, a, category?, enabled?}`（FAQ の追加）／`{kind: "override", target_key, a, category?}`（取得 FAQ の回答を差し替え）／`{kind: "hide", target_key}`（取得 FAQ を使わない）。同じ FAQ に 2 つ目の上書き・非表示は `409`、対象が無ければ `404`、上限 500 件 |
+| PATCH | `/api/admin/knowledge/manual/{id}` | 手動登録の変更（`category`・`q`・`a`・`enabled`。上書きは質問文、非表示は `enabled` 以外を変更しない）。POST・PATCH とも `source_message_ids`（bot メッセージ ID の配列）を渡すと、その改善候補を「対応済み」にする（v11）。一覧（GET）の各行に `sources`（もとになった質問の件数と最新 5 件） |
+| DELETE | `/api/admin/knowledge/manual/{id}` | 手動登録の削除（上書き・非表示を削除すると公式サイトの FAQ に戻る） |
 | POST | `/api/admin/knowledge/crawl` | 公式サイトからナレッジベースを再取得（約 1 分）。取得件数が 0 件・前回の半分未満の場合は `500` を返し、既存のナレッジベースは変更しない |
-| GET | `/api/admin/sessions` | 会話一覧。`?q=` でメッセージ内容を検索、`?category=` で分類の絞り込み、`?limit=`（最大 500）・`?offset=` |
+| GET | `/api/admin/sessions` | 会話一覧。`?q=` でメッセージ内容を検索、`?category=` で分類の絞り込み、`?feedback=` で改善候補の絞り込み（`bad`：👎 の回答を含む（対応済みも含む）／`bad_open`：未対応の 👎／`unanswered_open`：未対応の答えられなかった質問／`gaps_open`：そのどちらか）、`?limit=`（最大 500）・`?offset=`。各会話に `fb_bad`（👎 の数）・`gaps_open`（未対応の改善候補の数）が付く。`/api/admin/stats` の `stats` に `feedback_bad`（👎 の総数）・`feedback_bad_open`・`gaps_open` |
+| GET | `/api/admin/kb-gaps` | 改善候補（v11）。`?status=open\|all`・`?kind=all\|bad\|unanswered`・`?days=30`（0 は全期間）・`?group=similar\|text\|faq\|ai`。まとまりごとに代表の質問・ほかの言い方・件数（`bad`・`unanswered`）・最終日時・`message_ids`・対応状況の内訳・近い FAQ（`near_faq`）を件数順で返す |
+| POST | `/api/admin/kb-gaps/topics` | AI で改善候補の質問を内容ごとに分類し、見出しを保存する（`group=ai` で使う）。`{status, kind, days}`。最大 150 文を 1 回で送る（メールアドレスは伏せる）。1 日の AI 上限に数える。AI 未接続は `400`、出力を読めなければ `502` |
+| DELETE | `/api/admin/kb-gaps/topics` | AI 分類の結果を消す |
+| POST | `/api/admin/messages/review` | 改善候補の対応状況を変える。`{ids: [bot メッセージ ID…], status: "resolved" \| "ignored" \| "open"}`（`open` で未対応に戻す。最大 500 件。存在しない ID は無視） |
 | GET | `/api/admin/stats` | 統計と分類ごとの会話数（全メッセージを集計するため、管理画面は 30 秒ごとに取得） |
 | GET | `/api/admin/sessions/{id}` | 会話の詳細（メッセージ・分析データ・チケット） |
 | DELETE | `/api/admin/sessions/{id}` | 会話の削除（メッセージ・チケットを含む） |

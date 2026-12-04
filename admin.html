@@ -50,6 +50,16 @@
             <option value="">すべての分類</option>
           </select>
         </div>
+        <div class="list-head">
+          <select id="gap-filter" class="cat-filter" title="改善候補（お客様が 👎 と評価した回答・AI が答えられなかった質問）で絞り込み">
+            <option value="">すべての会話</option>
+            <option value="gaps_open">改善候補あり（未対応）</option>
+            <option value="bad_open">👎 あり（未対応）</option>
+            <option value="bad">👎 あり（対応済みを含む）</option>
+            <option value="unanswered_open">答えられなかった質問あり（未対応）</option>
+          </select>
+          <span class="badge red" id="gap-open-n" title="未対応の改善候補の数" hidden></span>
+        </div>
         <label class="toggle"><input type="checkbox" id="auto-refresh" checked> 3 秒ごとに自動更新</label>
         <label class="toggle"><input type="checkbox" id="follow" checked> 最新の会話を自動表示</label>
         <ul id="session-list" class="session-list"></ul>
@@ -160,15 +170,78 @@
       </div>
       <button id="kb-crawl" class="primary">⟳ 公式サイトから再取得</button>
     </div>
+    <!-- v11：改善候補（👎・答えられなかった質問。TODO #19） -->
+    <div class="block" id="gap-block">
+      <div class="kb-block-head">
+        <h3>改善候補（<span id="gap-n">0</span>）</h3>
+        <div class="gap-filters">
+          <select id="gap-status" class="cat-filter" title="対応状況">
+            <option value="open">未対応</option>
+            <option value="all">対応済みを含む</option>
+          </select>
+          <select id="gap-kind" class="cat-filter" title="種別">
+            <option value="all">👎＋答えられなかった</option>
+            <option value="bad">👎 のみ</option>
+            <option value="unanswered">答えられなかった のみ</option>
+          </select>
+          <select id="gap-days" class="cat-filter" title="期間">
+            <option value="7">最近 7 日</option>
+            <option value="30" selected>最近 30 日</option>
+            <option value="0">全期間</option>
+          </select>
+          <select id="gap-group" class="cat-filter" title="まとめ方">
+            <option value="similar">似た言い回しをまとめる</option>
+            <option value="text">同じ文だけまとめる</option>
+            <option value="faq">近い FAQ ごとにまとめる</option>
+            <option value="ai">AI の分類でまとめる</option>
+          </select>
+          <button id="gap-ai" type="button" title="今の条件の質問を AI に送り、内容ごとに分類します（AI モデルを 1 回呼び出します）">AI で分類</button>
+        </div>
+      </div>
+      <p class="muted">お客様が「👎」と評価した回答と、AI が答えられなかった質問です（返品・健康などの有人対応、注文番号の入力待ちは含みません）。ここから FAQ を登録・修正すると「対応済み」になります。</p>
+      <div id="gap-list" class="gap-list"></div>
+    </div>
     <div class="block">
       <input id="kb-search" class="kb-search" type="search" autocomplete="off" placeholder="ナレッジベースを絞り込み…（例：送料、ニトリル）">
     </div>
     <div class="kb-grid">
-      <div class="block"><h3>FAQ（<span id="kb-faq-n">0</span>）</h3><div id="kb-faqs" class="kb-list"></div></div>
+      <div class="block">
+        <div class="kb-block-head"><h3>FAQ（<span id="kb-faq-n">0</span>）</h3><button id="kb-add">＋ FAQ を追加</button></div>
+        <div id="kb-faqs" class="kb-list"></div>
+      </div>
       <div class="block"><h3>商品（<span id="kb-prod-n">0</span>）</h3><div id="kb-products" class="kb-list"></div></div>
+    </div>
+    <div class="block">
+      <h3>手動登録・変更（<span id="kb-manual-n">0</span>）</h3>
+      <p class="muted">管理画面で追加・上書き・非表示にした FAQ です。公式サイトから再取得しても消えません。</p>
+      <div id="kb-manual" class="kb-list"></div>
     </div>
     <div class="block"><h3>店舗情報ページ</h3><div id="kb-pages" class="kb-list"></div></div>
   </section>
+
+  <!-- FAQ の手動登録（ナレッジベース・リアルタイム監視の両方から開くため、タブの外に置く） -->
+    <dialog id="kb-dialog">
+      <form id="kb-form">
+        <h3 id="kb-dlg-title">FAQ を追加</h3>
+        <div id="kb-dlg-orig" class="kb-orig" hidden></div>
+        <button type="button" id="kb-dlg-switch" class="linklike kb-switch" hidden>質問の内容が違う場合：この質問を新しい FAQ として追加する →</button>
+        <label class="field-label" for="kb-f-cat">カテゴリ <span class="muted">（任意。上書きで空欄なら元のカテゴリのまま）</span></label>
+        <input id="kb-f-cat" maxlength="40" autocomplete="off">
+        <div id="kb-f-q-wrap">
+          <label class="field-label" for="kb-f-q">質問</label>
+          <input id="kb-f-q" maxlength="300" autocomplete="off" placeholder="例：土曜日は発送していますか？">
+        </div>
+        <label class="field-label" for="kb-f-a">回答 <span class="muted">（テキストのみ。お客様にそのまま表示され、AI の回答の根拠にもなります）</span></label>
+        <textarea id="kb-f-a" maxlength="3000" rows="7"></textarea>
+        <label class="kb-check"><input type="checkbox" id="kb-f-enabled" checked> 有効にする</label>
+        <div id="kb-dlg-error" class="test-result err" hidden></div>
+        <div class="dialog-actions">
+          <span class="spacer"></span>
+          <button type="button" id="kb-dlg-cancel">キャンセル</button>
+          <button type="submit" class="primary">保存</button>
+        </div>
+      </form>
+    </dialog>
 
   <!-- AI モデル設定 -->
   <section id="tab-settings" class="tab-body" hidden>

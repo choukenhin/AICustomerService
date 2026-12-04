@@ -11,21 +11,27 @@
   <section class="chat">
     <div class="chat-head">
       <img class="chat-logo" src="/img/logo-iimono.png" alt="厳選 iimono">
+      <span class="chat-avatar"><img src="/img/avatar-deer.png" alt=""></span>
       <div class="chat-head-text">
         <div class="title">いいもの本舗 · チャットサポート</div>
         <div class="sub" id="status"><i class="dot"></i>オンライン</div>
       </div>
-      <button id="reset" class="icon-btn" title="新しい会話を始める">↻ 新しい会話</button>
+      <button id="reset" class="icon-btn" title="新しい会話を始める" aria-label="新しい会話を始める">↻<span class="lbl"> 新しい会話</span></button>
+      <button id="close" class="icon-btn embed-only" title="閉じる" aria-label="チャットを閉じる">✕</button>
     </div>
     <div class="messages" id="messages"></div>
     <div class="composer">
-      <input id="input" placeholder="ご質問を入力してください（例：送料はいくらですか？）" autocomplete="off">
+      <input id="input" placeholder="ご質問を入力（例：送料はいくら？）" autocomplete="off">
       <button id="send" class="primary">送信</button>
     </div>
     <p class="privacy">
       チャットの内容はサービス品質向上のため記録され、一定期間後に自動削除されます。
       お名前・住所・電話番号・カード番号などの個人情報は入力しないでください。
       回答は AI により自動生成されるため、正確でない場合があります。
+    </p>
+    <p class="privacy-short embed-only">
+      個人情報（住所・電話番号など）は入力しないでください ·
+      <button type="button" id="privacy-more" class="linklike">詳細</button>
     </p>
   </section>
 

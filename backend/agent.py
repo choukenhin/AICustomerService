@@ -38,17 +38,35 @@ REFUSAL_REPLY = ("申し訳ございません。このご質問にはお答え�
 # LLM 出力の無害化（improvements #1）
 # ============================================================
 
-_URL = re.compile(r"https?://[^\s<）)」]+")
+# bug B3：URL は ASCII の文字だけ（日本語の文が続いても、そこで終わる）。「(」「)」「[」「]」は含めない。
+_URL_CHARS = r"[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]"
+# bug B4：Markdown のリンク [文字](https://...) と、むき出しの URL。escape 後の文字列に適用する
+_LINK = re.compile(rf"\[([^\]\n]{{1,200}})\]\((https?://{_URL_CHARS}+)\)|(https?://{_URL_CHARS}+)")
+_URL_TRAIL = ".,;:!?'"          # 文末の句読点は URL に含めない
+
+
+def _a(url: str, label: str) -> str:
+    return f'<a href="{url}" target="_blank" rel="noopener">{label}</a>'
+
+
+def _link(m: re.Match) -> str:
+    if m.group(2):
+        return _a(m.group(2), m.group(1))
+    url = m.group(3)
+    tail = ""
+    while url and url[-1] in _URL_TRAIL:
+        url, tail = url[:-1], url[-1] + tail
+    return _a(url, url) + tail
 
 
 def render_llm_text(text: str) -> str:
     """Claude の出力（プレーンテキスト／Markdown 風）を安全な HTML に変換する。
 
-    まず全体を escape し、その後に限定的な装飾（リンク・太字・改行）だけを許可する。
-    これにより、モデルが生の HTML を出しても実行されない。
+    まず全体を escape し、その後に限定的な装飾（リンク・太字・見出し・改行）だけを許可する。
+    これにより、モデルが生の HTML を出しても実行されない。リンクは http/https だけ。
     """
     s = html.escape(text, quote=True)
-    s = _URL.sub(lambda m: f'<a href="{m.group(0)}" target="_blank" rel="noopener">{m.group(0)}</a>', s)
+    s = _LINK.sub(_link, s)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
     s = re.sub(r"^#{1,4}\s*(.+)$", r"<b>\1</b>", s, flags=re.M)
     s = s.replace("\n", "<br>")

@@ -41,6 +41,8 @@ from pydantic import BaseModel, Field
 
 import agent
 import engine
+import kb_manual
+import kb_gaps
 import orders
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -106,6 +108,29 @@ KB_PROMPT_PAGE_CHARS = _env_int("KB_PROMPT_PAGE_CHARS", 3500)
 # v6：デモ用の注文データ（orders.DEMO_ORDERS）を、注文が 1 件も無い DB に投入するか。
 # 既定は開発環境のみ投入（本番に架空の注文を混ぜない）。本番でデモをする場合だけ 1 にする。
 SEED_DEMO_ORDERS = os.environ.get("SEED_DEMO_ORDERS", "0" if IS_PROD else "1").strip().lower() in ("1", "true", "yes")
+
+# EC サイトへの埋め込み（js/widget.js）：お客様画面（/）を iframe で表示してよいサイトのオリジン。
+# 例："https://iimono.co.jp https://www.iimono.co.jp"（空白またはカンマ区切り。"https://*.example.com" も可）。
+# 未設定なら自サイト内からだけ埋め込める。管理画面は常に埋め込み禁止。
+_ORIGIN_RE = re.compile(r"^https?://(\*\.)?[A-Za-z0-9.-]+(:\d{1,5})?$")
+
+
+def _parse_origins(value: str) -> list[str]:
+    out = []
+    for o in re.split(r"[\s,]+", value.strip()):
+        o = o.rstrip("/")
+        if not o:
+            continue
+        if _ORIGIN_RE.match(o):
+            out.append(o)
+        else:   # CSP ヘッダーに任意の文字列を混ぜないよう、形式が正しいものだけ使う
+            log.warning("EMBED_ALLOWED_ORIGINS の値を無視しました（形式が不正）: %r", o)
+    return out
+
+
+EMBED_ALLOWED_ORIGINS = _parse_origins(os.environ.get("EMBED_ALLOWED_ORIGINS", ""))
+# 再読み込み・ページ移動後に会話を復元できる時間（最後のやり取りからの分数。0 = 復元しない）
+SESSION_RESUME_MINUTES = _env_int("SESSION_RESUME_MINUTES", 30)
 
 SESSION_ACTIVE = "対応中"
 SESSION_HANDOVER = "有人対応へ転送"
@@ -213,6 +238,7 @@ def init_db() -> None:
         conn.execute("PRAGMA journal_mode = WAL")   # 読み書きの同時実行に強くする
         conn.executescript(SCHEMA)
         conn.executescript(orders.ORDERS_SCHEMA)        # v6：注文・商品（orders.py）
+        conn.executescript(kb_manual.KB_MANUAL_SCHEMA)  # v9：ナレッジの手動登録（kb_manual.py）
         for table, col, sql in COLUMN_MIGRATIONS:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -243,7 +269,12 @@ def init_db() -> None:
                              "GENERATED ALWAYS AS (json_extract(meta, '$.category')) VIRTUAL")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(m_category, session_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_solved ON messages(m_solved)")
+            if "m_review" not in mcols:
+                # v11：改善候補の対応状況（resolved / ignored。未対応は NULL）
+                conn.execute("ALTER TABLE messages ADD COLUMN m_review TEXT "
+                             "GENERATED ALWAYS AS (json_extract(meta, '$.review.status')) VIRTUAL")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_feedback ON messages(m_feedback)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_review ON messages(m_review)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_source ON messages(source)")
         except sqlite3.OperationalError:
             pass
@@ -417,15 +448,13 @@ def consume_daily_llm_quota() -> None:
         return
     key = "llm_count:" + time.strftime("%Y-%m-%d")
     with db() as conn:
-        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        n = int(row["value"]) if row else 0
-        if n >= LLM_DAILY_LIMIT:
+        # bug B9：「数えて → 足す」を 1 つの UPDATE で行う（以前は同時アクセスで上限を数回超えられた）。
+        # 最初の INSERT で書き込みロックを取るので、同時に来ても 1 件ずつ判定される。
+        conn.execute("INSERT INTO settings(key, value) VALUES(?, '0') ON CONFLICT(key) DO NOTHING", (key,))
+        cur = conn.execute("UPDATE settings SET value = CAST(value AS INTEGER) + 1 "
+                           "WHERE key = ? AND CAST(value AS INTEGER) < ?", (key, LLM_DAILY_LIMIT))
+        if cur.rowcount == 0:
             raise HTTPException(429, "本日の AI 回答の上限に達しました。お問い合わせフォームをご利用ください")
-        conn.execute(
-            "INSERT INTO settings(key, value) VALUES(?, '1') "
-            "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-            (key,),
-        )
         conn.execute("DELETE FROM settings WHERE key LIKE 'llm_count:%' AND key < ?",
                      ("llm_count:" + time.strftime("%Y-%m-%d", time.localtime(time.time() - 30 * 86400)),))
 
@@ -491,35 +520,68 @@ def _set_kb(mtime, data: dict) -> None:
                                           demo_hints=not IS_PROD))                # v2 #2
 
 
-def load_kb() -> dict:
-    """ナレッジベースを読み込む。ファイルが更新されたら自動で再読み込み。
+def _kb_manual_version() -> tuple[str, int]:
+    """手動登録の版（DB ファイル, settings.kb_version）。読めなければ 0（DB 未作成など）。"""
+    try:
+        with db() as conn:
+            return str(DB_PATH), kb_manual.get_version(conn)
+    except sqlite3.Error:
+        return str(DB_PATH), 0
 
-    v5 #2：読み込みに失敗した（書き込み途中・壊れた JSON 等）場合は、直前に読めた版を使い続ける。
-    以前は例外がそのまま出て、その間すべての会話が 500 になっていた。
-    ファイルが無い場合も空のナレッジでエンジンを作る（以前は engine が None のままだった）。
+
+def _kb_manual_rows() -> list[dict]:
+    try:
+        with db() as conn:
+            return kb_manual.list_rows(conn)
+    except sqlite3.Error as e:            # テーブル未作成など。手動登録なしで動かす
+        log.warning("ナレッジの手動登録を読み込めませんでした（取得分のみで動かします）：%s", e)
+        return []
+
+
+def _read_crawled_kb() -> dict:
+    data = json.loads(KB_PATH.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("faqs", []), list):
+        raise ValueError("knowledge.json の形式が不正です")
+    return data
+
+
+def load_kb() -> dict:
+    """ナレッジベース（取得分 knowledge.json ＋ 手動登録 kb_manual を合わせたもの）を返す。
+
+    knowledge.json の更新（mtime）または手動登録の変更（settings.kb_version）を検知して自動で作り直す。
+    v5 #2：knowledge.json が読めない（書き込み途中・壊れた JSON 等）場合は、直前に読めた取得分を使い続ける。
+    ファイルが無い場合も空のナレッジでエンジンを作る。
+    v9：手動登録は DB に別保存し、ここで合わせる（再取得で消えない。docs/improvements-v9.md）。
     """
     mtime = KB_PATH.stat().st_mtime if KB_PATH.exists() else None
-    if _kb_cache["engine"] is not None and _kb_cache["mtime"] == mtime:
+    ver = _kb_manual_version()
+    if _kb_cache["engine"] is not None and _kb_cache["mtime"] == mtime and _kb_cache.get("ver") == ver:
         return _kb_cache["data"]
     with _kb_lock:
-        if _kb_cache["engine"] is not None and _kb_cache["mtime"] == mtime:
+        if _kb_cache["engine"] is not None and _kb_cache["mtime"] == mtime and _kb_cache.get("ver") == ver:
             return _kb_cache["data"]
+        crawled = _kb_cache.get("crawled")
         if mtime is None:
-            _set_kb(None, dict(_EMPTY_KB))
-            return _kb_cache["data"]
-        if _kb_cache["engine"] is not None and _kb_cache.get("bad_mtime") == mtime:
-            return _kb_cache["data"]          # 壊れたままのファイルを毎回読み直さない（ログも 1 回だけ）
+            crawled = dict(_EMPTY_KB)
+        elif crawled is None or _kb_cache["mtime"] != mtime:
+            try:
+                crawled = _read_crawled_kb()
+            except (OSError, ValueError) as e:
+                # mtime を記録するので、壊れたままのファイルを毎回読み直さない（ログも 1 回だけ）
+                log.warning("ナレッジベースを読み込めませんでした（直前の版を使います）：%s", e)
+                crawled = crawled if crawled is not None else dict(_EMPTY_KB)
+        prev = dict(_kb_cache)
         try:
-            data = json.loads(KB_PATH.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("knowledge.json の形式が不正です")
-            _set_kb(mtime, data)
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            log.warning("ナレッジベースを読み込めませんでした（直前の版を使います）：%s", e)
+            _set_kb(mtime, kb_manual.merge(crawled, _kb_manual_rows()))
+            _kb_cache.update(crawled=crawled, ver=ver)
+        except (KeyError, TypeError, AttributeError) as e:
+            # 取得分の中身が想定外（FAQ に q が無い等）→ 直前の版に戻す
+            log.warning("ナレッジベースを組み立てられませんでした（直前の版を使います）：%s", e)
+            _kb_cache.clear()
+            _kb_cache.update(prev)
             if _kb_cache["engine"] is None:
-                _set_kb(None, dict(_EMPTY_KB))
-            # ファイルが更新されたら（mtime が変われば）再読み込みを試みる
-            _kb_cache["bad_mtime"] = mtime
+                _set_kb(None, kb_manual.merge(dict(_EMPTY_KB), []))
+            _kb_cache.update(mtime=mtime, ver=ver)
     return _kb_cache["data"]
 
 
@@ -550,6 +612,11 @@ def build_system_prompt(kb: dict) -> str:
         "- 丁寧かつ簡潔に。通常は3〜5文以内。商品を案内するときは商品名・価格・商品ページURLを添える。",
         "- 下記の「ナレッジベース」に書かれている情報だけを根拠にする。記載のない価格・在庫・納期・ポリシーは推測せず、",
         f"  お問い合わせフォーム（{shop.get('contact_url', '')}）を案内する。",
+        "- ナレッジベースの「店舗からの最新情報」は、他のどの記載よりも優先する。公式サイトの FAQ・商品説明・",
+        "  店舗情報ページと内容が異なる場合は、「店舗からの最新情報」の内容を結論として案内する。",
+        "  情報の出どころ・優先順位・記載の違いは社内の事情なので、お客様への回答では説明しない。",
+        "- 回答に「ナレッジベース」「店舗からの最新情報」「最優先」「記載」などの社内向けの言葉を使わない。",
+        "  店員がお客様に直接答えるように、結論と必要な案内だけを書く。",
         "- 担当者への連絡方法は、お問い合わせフォームだけを案内する。チャットで担当者につなぐ・受付番号を発行する・",
         "  メールや電話で連絡する、といった案内はしない。",
         "- 個別の注文状況・配送状況は、注文番号の入力を案内する。",
@@ -560,14 +627,21 @@ def build_system_prompt(kb: dict) -> str:
         "- お客様に氏名・住所・電話番号・カード番号などの個人情報を入力させない。",
         "",
         "# ナレッジベース",
-        f"（{kb.get('crawled_at', '')} 時点のサイト情報）",
-        "",
-        "## よくあるご質問",
     ]
     # v2 #4：system プロンプトの肥大化を防ぐため、商品・ページ数とページ本文長に上限を設ける。
     # 大きなカタログでも際限なくトークンを消費しない（デモ規模では既定値で全件入る）。
-    for f in kb.get("faqs", [])[:KB_PROMPT_MAX_FAQS]:
-        lines.append(f"Q[{f['category']}]: {f['q']}\nA: {f['a']}")
+    # v9：管理画面で登録・上書きした FAQ（source=manual）は「店舗からの最新情報」として先頭の別の節に置く。
+    #     行ごとの印にすると、AI がその印や食い違いを回答で説明してしまうため。
+    faqs = kb.get("faqs", [])[:KB_PROMPT_MAX_FAQS]
+    manual = [f for f in faqs if f.get("source") == "manual"]
+    if manual:
+        lines += ["## 店舗からの最新情報（最優先）"]
+        lines += [f"Q{'[' + f['category'] + ']' if f.get('category') else ''}: {f['q']}\nA: {f['a']}" for f in manual]
+        lines.append("")
+    lines += [f"## よくあるご質問（{kb.get('crawled_at', '')} 時点の公式サイト）"]
+    for f in faqs:
+        if f.get("source") != "manual":
+            lines.append(f"Q[{f.get('category', '')}]: {f['q']}\nA: {f['a']}")
     products = kb.get("products", [])
     lines += ["", "## 商品一覧"]
     for p in products[:KB_PROMPT_MAX_PRODUCTS]:
@@ -679,12 +753,21 @@ _CSP = (
 )
 
 
+def _embed_page_csp() -> str:
+    """お客様画面（/）用の CSP。EC サイトのチャットウィジェット（iframe）から表示できるよう、許可したオリジンだけ埋め込みを認める。"""
+    return _CSP.replace("frame-ancestors 'none'",
+                        "frame-ancestors " + " ".join(["'self'", *EMBED_ALLOWED_ORIGINS]))
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     resp = await call_next(request)
-    resp.headers.setdefault("Content-Security-Policy", _CSP)
+    embeddable = request.url.path == "/"     # 埋め込みを許すのはお客様画面だけ（管理画面・API は不可）
+    resp.headers.setdefault("Content-Security-Policy", _embed_page_csp() if embeddable else _CSP)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    resp.headers.setdefault("X-Frame-Options", "DENY")
+    if not embeddable:
+        # X-Frame-Options は許可リストを書けないので、お客様画面では付けない（CSP frame-ancestors で制御）
+        resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     # JS/CSS は毎回サーバーに更新確認させる（ETag で未変更なら 304 なので軽い）。
     # 付けないとブラウザが古い admin.js をキャッシュから使い、新しい HTML と食い違うことがある
@@ -717,6 +800,35 @@ def create_session(request: Request):
         conn.execute("INSERT INTO sessions(id, created_at, updated_at, status) VALUES(?, ?, ?, ?)",
                      (sid, now, now, SESSION_ACTIVE))
     return {"id": sid}
+
+
+@app.get("/api/sessions/{sid}/history")
+def session_messages(sid: str, request: Request):
+    """会話の復元用（#28）：ページの再読み込み・EC サイト内のページ移動後に、表示中だった会話を描き直す。
+
+    会話 ID は推測できないランダム値なので、これを知っている本人だけが読める。
+    最後のやり取りから SESSION_RESUME_MINUTES 分を過ぎた会話は返さない（共用 PC で他人に見られないように）。
+    分析データ（意図・処理フローなど）は返さず、表示に必要な項目だけを返す。
+    """
+    rate_limit(request, "history", 30)
+    with db() as conn:
+        s = conn.execute("SELECT updated_at FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if (not s or SESSION_RESUME_MINUTES <= 0
+                or time.time() - s["updated_at"] > SESSION_RESUME_MINUTES * 60):
+            raise HTTPException(404, "会話が見つかりません")
+        rows = conn.execute(
+            "SELECT id, role, content, meta, created_at FROM messages WHERE session_id = ? "
+            "ORDER BY id DESC LIMIT 60", (sid,)
+        ).fetchall()
+    items = []
+    for r in reversed(rows):
+        item = {"id": r["id"], "role": r["role"], "content": r["content"], "created_at": r["created_at"]}
+        if r["role"] == "bot":
+            meta = json.loads(r["meta"]) if r["meta"] else {}
+            item["solved"] = bool(meta.get("solved"))
+            item["feedback"] = meta.get("feedback")
+        items.append(item)
+    return {"messages": items}
 
 
 class TurnIn(BaseModel):
@@ -908,11 +1020,19 @@ def _persist_turn(sid, text, res, source, llm_raw, new_pending, verified) -> int
         )
         bot_id = bot_cur.lastrowid
         for tk in res["tickets"]:
-            conn.execute(
-                "INSERT OR IGNORE INTO tickets(id, session_id, reason, detail, status, created_at, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (tk["id"], sid, tk["reason"], tk["detail"], TICKET_STATUSES[0], now, now),
-            )
+            # bug B11：受付番号が万一重なっても黙って捨てず、番号を振り直して保存する
+            tid = tk["id"]
+            for _ in range(5):
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO tickets(id, session_id, reason, detail, status, created_at, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    (tid, sid, tk["reason"], tk["detail"], TICKET_STATUSES[0], now, now),
+                )
+                if cur.rowcount:
+                    break
+                tid = engine.new_ticket_id()
+            else:
+                log.error("チケットを保存できませんでした（受付番号の重複：session=%s）", sid)
         status = SESSION_HANDOVER if res["handover"] else None
         cur_cat = conn.execute("SELECT category FROM sessions WHERE id = ?", (sid,)).fetchone()
         session_cat = engine.merge_session_category(cur_cat["category"] if cur_cat else None,
@@ -981,13 +1101,13 @@ def _stream_turn(sid, text, request, pending, verified, history, sse):
     try:
         if res["need_llm"] and current_api_key() and _llm_slots.acquire(blocking=False):
             consumed = False
+            acc: list[str] = []
+            simple = res["intent"].get("type") == "faq"
             try:
                 rate_limit(request, "llm", CHAT_RATE_PER_MIN)   # v2 #1
                 consume_daily_llm_quota()
                 consumed = True
-                simple = res["intent"].get("type") == "faq"
                 hist = _mask_for_llm(history + [{"role": "user", "content": text}])   # v5 #5
-                acc = []
                 info: dict = {}
                 for chunk in _stream_llm(hist, simple, info):
                     acc.append(chunk)
@@ -1007,6 +1127,20 @@ def _stream_turn(sid, text, request, pending, verified, history, sse):
                 res["trace"] = res["trace"][:-1] + [
                     {"step": "AI モデル（ストリーミング）", "detail": f"{model} が回答"}
                 ] + res["trace"][-1:]
+            except GeneratorExit:
+                # bug B10：AI の回答中にお客様が画面を閉じた。費用は発生しているので、
+                # 途中まで生成された AI の回答を AI 回答として保存する（以前はルール回答として保存され、記録と食い違っていた）
+                partial = "".join(acc).strip()
+                if partial:
+                    res["text"] = agent.render_llm_text(partial)
+                    state["llm_raw"] = partial
+                    state["source"] = "llm"
+                    res["solved"] = False
+                    model = agent.MODEL_SIMPLE if simple else agent.MODEL
+                    res["trace"] = res["trace"][:-1] + [
+                        {"step": "AI モデル（ストリーミング）", "detail": f"{model} が回答中にお客様が切断（途中まで保存）"}
+                    ] + res["trace"][-1:]
+                raise
             except HTTPException as e:
                 if consumed:                                 # v3 #1：消費した分だけ戻す
                     refund_daily_llm_quota()
@@ -1053,16 +1187,13 @@ def feedback(sid: str, body: FeedbackIn, request: Request):
     """
     rate_limit(request, "feedback", 60)
     with db() as conn:
-        row = conn.execute(
-            "SELECT meta FROM messages WHERE id = ? AND session_id = ? AND role = 'bot'",
-            (body.message_id, sid),
-        ).fetchone()
-        if not row:
+        # bug B8：meta 全体を書き戻さず feedback だけを変える（管理画面の対応状況 review と同時に書いても消し合わない）
+        cur = conn.execute(
+            "UPDATE messages SET meta = json_set(COALESCE(meta, '{}'), '$.feedback', ?) "
+            "WHERE id = ? AND session_id = ? AND role = 'bot'",
+            (1 if body.helpful else 0, body.message_id, sid))
+        if cur.rowcount == 0:
             raise HTTPException(404, "対象のメッセージが見つかりません")
-        meta = json.loads(row["meta"]) if row["meta"] else {}
-        meta["feedback"] = 1 if body.helpful else 0
-        conn.execute("UPDATE messages SET meta = ? WHERE id = ?",
-                     (json.dumps(meta, ensure_ascii=False), body.message_id))
     return {"ok": True}
 
 
@@ -1079,7 +1210,7 @@ def _update_verified(eng, verified: set, res: dict, prev_pending: Optional[dict]
         o = eng.orders.get(order_no)
     except Exception:  # noqa: BLE001  読めなければ確認済みにしない（engine 側も「確認できません」と答えている）
         return
-    if orders.email_matches(o, text):
+    if orders.email_matches(o, engine.extract_email(text) or text):     # bug B2：文中のアドレスでも確認できる
         verified.add(order_no)
 
 
@@ -1177,6 +1308,9 @@ def test_settings(body: SettingsIn):
         url = current_base_url()
     else:
         url = body.base_url.strip().rstrip("/")
+        # bug B7：保存と同じく https だけ（http だと API キーが平文で送られる）
+        if url and not url.startswith("https://"):
+            raise HTTPException(400, "API エンドポイントは https:// で始まる URL を入力してください")
     t0 = time.time()
     text = call_claude(key, url, "", [{"role": "user", "content": "「接続成功」とだけ返答してください。"}], max_tokens=256)
     return {"ok": True, "reply": text or "（接続済み）", "ms": int((time.time() - t0) * 1000), "model": MODEL}
@@ -1184,8 +1318,271 @@ def test_settings(body: SettingsIn):
 
 @admin_api.get("/knowledge")
 def get_knowledge():
-    """ナレッジベース全体（管理画面の閲覧用）。v5 #3：以前は公開 API だった。"""
+    """ナレッジベース全体（管理画面の閲覧用）。v5 #3：以前は公開 API だった。
+    v9：取得分と手動登録を合わせた結果。FAQ ごとに source（manual / crawl）と key が付く。"""
     return load_kb()
+
+
+# ------------------------------------------------------------
+# ナレッジの手動登録（v9：kb_manual.py。取得分とは別に DB へ保存し、load_kb で合わせる）
+# ------------------------------------------------------------
+
+class KbManualIn(BaseModel):
+    kind: Literal["add", "override", "hide"]
+    target_key: Optional[str] = Field(default=None, max_length=64)    # override / hide：対象の取得 FAQ
+    category: str = Field(default="", max_length=40)
+    q: str = Field(default="", max_length=300)
+    a: str = Field(default="", max_length=3000)
+    enabled: bool = True
+    # v11：改善候補（👎・答えられなかった回答）から登録したとき、その bot メッセージを「対応済み」にする
+    source_message_ids: list[int] = Field(default_factory=list, max_length=500)
+
+
+class KbManualUpdate(BaseModel):
+    category: Optional[str] = Field(default=None, max_length=40)
+    q: Optional[str] = Field(default=None, max_length=300)
+    a: Optional[str] = Field(default=None, max_length=3000)
+    enabled: Optional[bool] = None
+    source_message_ids: list[int] = Field(default_factory=list, max_length=500)
+
+
+REVIEW_ACTIONS = {"add": "faq_add", "override": "faq_override", "hide": "faq_hide", "edit": "faq_edit",
+                  "manual": "manual"}
+
+
+def _set_review(conn, ids: list[int], status: str, action: str = "manual",
+                manual_id: Optional[int] = None) -> int:
+    """bot メッセージの対応状況（meta.review）を書き換える。status=open で未対応に戻す。更新件数を返す。"""
+    # bug B8：meta 全体を書き戻さず review だけを変える（お客様の評価 feedback と同時に書いても消し合わない）
+    n = 0
+    review = {"status": status, "at": int(time.time()), "action": action}
+    if manual_id is not None:
+        review["manual_id"] = manual_id
+    for mid in dict.fromkeys(ids):
+        if status == "open":
+            cur = conn.execute("UPDATE messages SET meta = json_remove(meta, '$.review') "
+                               "WHERE id = ? AND role = 'bot' AND json_extract(meta, '$.review') IS NOT NULL", (mid,))
+        else:
+            cur = conn.execute("UPDATE messages SET meta = json_set(COALESCE(meta, '{}'), '$.review', json(?)) "
+                               "WHERE id = ? AND role = 'bot'", (json.dumps(review, ensure_ascii=False), mid))
+        n += cur.rowcount
+    return n
+
+
+def _manual_sources(conn) -> dict[int, dict]:
+    """v11：手動登録ごとに、登録のもとになった改善候補（お客様の質問）を返す。"""
+    out: dict[int, dict] = {}
+    rows = conn.execute(
+        "SELECT b.id AS mid, b.session_id, b.created_at AS at, u.content AS question, "
+        "json_extract(b.meta, '$.review.manual_id') AS rid "
+        f"FROM messages b {kb_gaps.JOIN_USER} "
+        "WHERE b.m_review = 'resolved' AND json_extract(b.meta, '$.review.manual_id') IS NOT NULL "
+        "ORDER BY b.id DESC").fetchall()
+    for r in rows:
+        d = out.setdefault(int(r["rid"]), {"count": 0, "items": []})
+        d["count"] += 1
+        if len(d["items"]) < 5:
+            d["items"].append({"mid": r["mid"], "session_id": r["session_id"], "at": r["at"],
+                               "question": r["question"]})
+    return out
+
+
+def _crawled_faq_index() -> dict[str, dict]:
+    """取得分の FAQ（手動登録を合わせる前）を faq_key で引けるようにする。"""
+    load_kb()
+    return {kb_manual.faq_key(f.get("q", "")): f for f in (_kb_cache.get("crawled") or {}).get("faqs") or []}
+
+
+@admin_api.get("/knowledge/manual")
+def list_kb_manual():
+    """手動登録の一覧。override / hide の対象が取得分に見つからない行は missing=True。"""
+    index = _crawled_faq_index()
+    with db() as conn:
+        rows = kb_manual.list_rows(conn)
+        sources = _manual_sources(conn)
+    for r in rows:
+        r["enabled"] = bool(r["enabled"])
+        r["sources"] = sources.get(r["id"], {"count": 0, "items": []})
+        r["missing"] = r["kind"] != "add" and r["target_key"] not in index
+        if r["kind"] != "add" and not r["missing"]:
+            r["target_q"] = index[r["target_key"]].get("q", r["target_q"])
+            r["target_a"] = index[r["target_key"]].get("a", "")
+    return {"items": rows, "max": kb_manual.MAX_ROWS}
+
+
+@admin_api.post("/knowledge/manual")
+def create_kb_manual(body: KbManualIn):
+    q, a, cat = body.q.strip(), body.a.strip(), body.category.strip()
+    target_key, target_q = None, ""
+    if body.kind == "add":
+        if not q or not a:
+            raise HTTPException(400, "質問と回答を入力してください")
+    else:
+        f = _crawled_faq_index().get(body.target_key or "")
+        if not f:
+            raise HTTPException(404, "対象の FAQ が見つかりません（再取得で変わった可能性があります）")
+        if body.kind == "override" and not a:
+            raise HTTPException(400, "差し替える回答を入力してください")
+        target_key, target_q, q = body.target_key, f.get("q", ""), ""
+        if body.kind == "hide":
+            a, cat = "", ""
+    with db() as conn:
+        if kb_manual.count_rows(conn) >= kb_manual.MAX_ROWS:
+            raise HTTPException(400, f"手動登録は {kb_manual.MAX_ROWS} 件までです。不要なものを削除してください")
+        try:
+            rid = kb_manual.insert_row(conn, kind=body.kind, target_key=target_key, target_q=target_q,
+                                       category=cat, q=q, a=a, enabled=body.enabled)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "この FAQ には既に上書き・非表示の設定があります。そちらを編集してください")
+        if body.source_message_ids:
+            _set_review(conn, body.source_message_ids, "resolved", REVIEW_ACTIONS[body.kind], rid)
+        row = kb_manual.get_row(conn, rid)
+    load_kb()
+    return row
+
+
+@admin_api.patch("/knowledge/manual/{rid}")
+def update_kb_manual(rid: int, body: KbManualUpdate):
+    fields = body.model_dump(exclude_none=True)
+    source_ids = fields.pop("source_message_ids", [])
+    for k in ("category", "q", "a"):
+        if k in fields:
+            fields[k] = fields[k].strip()
+    with db() as conn:
+        row = kb_manual.get_row(conn, rid)
+        if not row:
+            raise HTTPException(404, "登録が見つかりません")
+        if row["kind"] == "hide":
+            fields = {k: v for k, v in fields.items() if k == "enabled"}
+        elif row["kind"] == "override":
+            fields.pop("q", None)                           # 質問文は取得分のまま
+        new = {**row, **fields}
+        if row["kind"] == "add" and (not new["q"] or not new["a"]):
+            raise HTTPException(400, "質問と回答を入力してください")
+        if row["kind"] == "override" and not new["a"]:
+            raise HTTPException(400, "差し替える回答を入力してください")
+        kb_manual.update_row(conn, rid, fields)
+        if source_ids:
+            _set_review(conn, source_ids, "resolved", REVIEW_ACTIONS["edit"], rid)
+        row = kb_manual.get_row(conn, rid)
+    load_kb()
+    return row
+
+
+@admin_api.delete("/knowledge/manual/{rid}")
+def delete_kb_manual(rid: int):
+    with db() as conn:
+        if not kb_manual.delete_row(conn, rid):
+            raise HTTPException(404, "登録が見つかりません")
+    load_kb()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------
+# 改善候補（v11：TODO #19。👎 の回答・答えられなかった質問。kb_gaps.py）
+# ------------------------------------------------------------
+
+GAP_TOPICS_KEY = "kb_gap_topics"      # settings：AI 分類の結果（text_key → 見出し、JSON）
+
+
+def _gap_rows(status: str, kind: str, days: int) -> list[dict]:
+    conds = ["b.role = 'bot'"]
+    params: list[Any] = []
+    conds.append({"bad": kb_gaps.GAP_BAD, "unanswered": kb_gaps.GAP_UNANSWERED}.get(kind, kb_gaps.GAP_ANY))
+    if status == "open":
+        conds.append(kb_gaps.GAP_OPEN)
+    if days > 0:
+        conds.append("b.created_at >= ?")
+        params.append(time.time() - days * 86400)
+    sql = ("SELECT b.id AS mid, b.session_id, b.created_at AS at, b.meta AS bmeta, b.source AS bsource, "
+           "b.m_review AS review, u.content AS question, u.intent, u.sentiment, u.meta AS umeta "
+           f"FROM messages b {kb_gaps.JOIN_USER} WHERE {' AND '.join(conds)} ORDER BY b.id DESC LIMIT ?")
+    with db() as conn:
+        rows = conn.execute(sql, (*params, kb_gaps.MAX_ROWS)).fetchall()
+    out = []
+    for r in rows:
+        bmeta = json.loads(r["bmeta"]) if r["bmeta"] else {}
+        kinds = kb_gaps.gap_kinds(bmeta, r["bsource"],
+                                  {"meta": r["umeta"], "intent": r["intent"], "sentiment": r["sentiment"]})
+        if kind != "all":
+            kinds = [k for k in kinds if k == kind] or kinds
+        out.append({"mid": r["mid"], "session_id": r["session_id"], "at": r["at"], "question": r["question"],
+                    "intent": r["intent"], "kinds": kinds, "review": r["review"]})
+    return out
+
+
+def _gap_topics() -> dict:
+    try:
+        d = json.loads(get_setting(GAP_TOPICS_KEY) or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+@admin_api.get("/kb-gaps")
+def list_kb_gaps(status: Literal["open", "all"] = "open", kind: Literal["all", "bad", "unanswered"] = "all",
+                 days: int = 30, group: Literal["similar", "text", "faq", "ai"] = "similar"):
+    """改善候補（👎・答えられなかった質問）を、似た質問ごとにまとめて件数順に返す。"""
+    days = max(0, min(days, 3650))
+    rows = _gap_rows(status, kind, days)
+    eng = get_engine()
+    faq_index = {f.get("q"): f for f in load_kb().get("faqs") or []}
+    topics = _gap_topics()
+    groups = kb_gaps.build_groups(rows, group, search=eng.kb.search, topics=topics, faq_index=faq_index)
+    return {"items": groups, "total": len(rows), "truncated": len(rows) >= kb_gaps.MAX_ROWS,
+            "topics": len(topics), "llm_enabled": bool(current_api_key())}
+
+
+class GapTopicsIn(BaseModel):
+    status: Literal["open", "all"] = "open"
+    kind: Literal["all", "bad", "unanswered"] = "all"
+    days: int = Field(default=30, ge=0, le=3650)
+
+
+@admin_api.post("/kb-gaps/topics")
+def classify_kb_gaps(body: GapTopicsIn, request: Request):
+    """AI で改善候補の質問を内容ごとに分類し、見出しを保存する（三期。1 回の呼び出しで最大 150 文）。"""
+    rate_limit(request, "gap_topics", 5)
+    key = current_api_key()
+    if not key:
+        raise HTTPException(400, "AI モデルが未接続です。「AI モデル設定」で API キーを設定してください")
+    keys, questions = kb_gaps.unique_keys(_gap_rows(body.status, body.kind, body.days))
+    if not questions:
+        return {"ok": True, "classified": 0, "topics": len(_gap_topics())}
+    consume_daily_llm_quota()
+    try:
+        masked = [_EMAIL_RE.sub(EMAIL_MASK, q) for q in questions]          # メールアドレスは送らない（v5 #5）
+        text = call_claude(key, current_base_url(), kb_gaps.AI_SYSTEM,
+                           [{"role": "user", "content": kb_gaps.ai_prompt(masked)}], max_tokens=4000)
+        new = kb_gaps.parse_ai_topics(text, keys)
+    except ValueError as e:
+        refund_daily_llm_quota()
+        raise HTTPException(502, f"AI の分類結果を読み取れませんでした（{e}）。もう一度お試しください")
+    except HTTPException:
+        refund_daily_llm_quota()
+        raise
+    merged = kb_gaps.merge_topics(_gap_topics(), new)
+    set_setting(GAP_TOPICS_KEY, json.dumps(merged, ensure_ascii=False))
+    return {"ok": True, "classified": len(new), "groups": len(set(new.values())), "topics": len(merged)}
+
+
+@admin_api.delete("/kb-gaps/topics")
+def clear_kb_gap_topics():
+    set_setting(GAP_TOPICS_KEY, "")
+    return {"ok": True}
+
+
+class ReviewIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    status: Literal["resolved", "ignored", "open"]
+
+
+@admin_api.post("/messages/review")
+def review_messages(body: ReviewIn):
+    """改善候補の対応状況を変える（resolved：対応済み / ignored：対応不要 / open：未対応に戻す）。"""
+    with db() as conn:
+        n = _set_review(conn, body.ids, body.status, REVIEW_ACTIONS["manual"])
+    return {"ok": True, "updated": n}
 
 
 _crawl_lock = threading.Lock()
@@ -1222,15 +1619,19 @@ def list_categories():
 
 
 @admin_api.get("/sessions")
-def list_sessions(q: str = "", category: str = "", limit: int = 100, offset: int = 0):
+def list_sessions(q: str = "", category: str = "",
+                  feedback: Literal["", "bad", "bad_open", "unanswered_open", "gaps_open"] = "",
+                  limit: int = 100, offset: int = 0):
     # v2 #6：ページング。1 ページ分だけ取得し、次ページの有無を返す。
+    # v10：feedback=bad で「👎（役に立たなかった）の評価がある会話」だけに絞る。各会話に fb_bad（👎 の数）を付ける。
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
     if category and category not in engine.CATEGORY_NAMES:
         raise HTTPException(400, "不明な分類です")
     sql = """
         SELECT s.*, COUNT(m.id) AS message_count,
-               SUM(CASE WHEN m.source = 'llm' THEN 1 ELSE 0 END) AS llm_count
+               SUM(CASE WHEN m.source = 'llm' THEN 1 ELSE 0 END) AS llm_count,
+               SUM(CASE WHEN m.m_feedback = 0 THEN 1 ELSE 0 END) AS fb_bad
         FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
         {where}
         GROUP BY s.id
@@ -1247,15 +1648,30 @@ def list_sessions(q: str = "", category: str = "", limit: int = 100, offset: int
         # 要件 F-2：その分類のお客様メッセージを 1 件以上含む会話
         conds.append("s.id IN (SELECT session_id FROM messages WHERE m_category = ? AND role = 'user')")
         params.append(category)
+    if feedback == "bad":
+        conds.append("s.id IN (SELECT session_id FROM messages WHERE m_feedback = 0)")
+    elif feedback:
+        # v11：未対応の改善候補（👎 / 答えられなかった / その両方）を含む会話
+        cond = {"bad_open": kb_gaps.GAP_BAD, "unanswered_open": kb_gaps.GAP_UNANSWERED}.get(feedback, kb_gaps.GAP_ANY)
+        conds.append(f"s.id IN (SELECT b.session_id FROM messages b {kb_gaps.JOIN_USER} "
+                     f"WHERE b.role = 'bot' AND {cond} AND {kb_gaps.GAP_OPEN})")
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
     params.append(limit + 1)      # 次ページ有無の判定用に 1 件多く取る
     params.append(offset)
     with db() as conn:
         rows = conn.execute(sql.format(where=where), params).fetchall()
-    has_more = len(rows) > limit
-    rows = rows[:limit]
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        # v11：会話ごとの未対応の改善候補の数
+        ids = [r["id"] for r in rows]
+        gaps = {}
+        if ids:
+            gaps = dict(conn.execute(
+                f"SELECT b.session_id, COUNT(*) FROM messages b {kb_gaps.JOIN_USER} "
+                f"WHERE b.session_id IN ({','.join('?' * len(ids))}) AND b.role = 'bot' "
+                f"AND {kb_gaps.GAP_ANY} AND {kb_gaps.GAP_OPEN} GROUP BY b.session_id", ids).fetchall())
     return {
-        "items": [dict(r) for r in rows],
+        "items": [{**dict(r), "gaps_open": gaps.get(r["id"], 0)} for r in rows],
         "has_more": has_more,
         "offset": offset,
         # 絞り込みの選択肢も一緒に返す（一覧が表示できれば選択肢も必ず出る。別リクエストの失敗に左右されない）
@@ -1276,10 +1692,17 @@ def get_stats():
             "SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS questions, "
             "SUM(CASE WHEN role = 'bot' AND m_solved THEN 1 ELSE 0 END) AS solved, "
             "SUM(CASE WHEN m_feedback = 1 THEN 1 ELSE 0 END) AS fb_up, "
+            "SUM(CASE WHEN m_feedback = 0 THEN 1 ELSE 0 END) AS fb_down, "
             "SUM(CASE WHEN m_feedback IS NOT NULL THEN 1 ELSE 0 END) AS fb_total, "
             "SUM(CASE WHEN source = 'llm' THEN 1 ELSE 0 END) AS llm FROM messages"
         ).fetchone()
         handover = conn.execute("SELECT COUNT(*) FROM sessions WHERE status = ?", (SESSION_HANDOVER,)).fetchone()[0]
+        gaps_open = conn.execute(                                        # v11：未対応の改善候補
+            f"SELECT COUNT(*) FROM messages b {kb_gaps.JOIN_USER} "
+            f"WHERE b.role = 'bot' AND {kb_gaps.GAP_ANY} AND {kb_gaps.GAP_OPEN}").fetchone()[0]
+        bad_open = conn.execute(
+            f"SELECT COUNT(*) FROM messages b WHERE b.role = 'bot' AND {kb_gaps.GAP_BAD} AND {kb_gaps.GAP_OPEN}"
+        ).fetchone()[0]
         open_tickets = conn.execute("SELECT COUNT(*) FROM tickets WHERE status != ?", (TICKET_STATUSES[2],)).fetchone()[0]
         # 要件 F-1 / A-2：分類ごとの会話数（その分類のメッセージを含む会話）
         category_counts = {r[0]: r[1] for r in conn.execute(
@@ -1295,6 +1718,9 @@ def get_stats():
             "solve_rate": round((totals["solved"] or 0) / questions * 100) if questions else None,
             "satisfaction": round((totals["fb_up"] or 0) / fb_total * 100) if fb_total else None,
             "feedback_count": fb_total,
+            "feedback_bad": totals["fb_down"] or 0,                      # v10：👎 の数（絞り込みの目安）
+            "feedback_bad_open": bad_open,                                # v11：未対応の 👎
+            "gaps_open": gaps_open,                                       # v11：未対応の改善候補
             "llm": totals["llm"] or 0,
             "handover": handover,
             "open_tickets": open_tickets,
@@ -1320,6 +1746,10 @@ def get_session(sid: str):
     for m in msgs:
         d = dict(m)
         d["meta"] = json.loads(d["meta"]) if d.get("meta") else None
+        if d["role"] == "bot":
+            # v11：改善候補か（bad / unanswered）。直前のお客様メッセージと組で判定する
+            prev = out[-1] if out and out[-1]["role"] == "user" and out[-1]["id"] == d["id"] - 1 else None
+            d["gap"] = kb_gaps.gap_kinds(d["meta"], d.get("source"), prev)
         out.append(d)
     return {"session": dict(s), "messages": out, "tickets": [dict(t) for t in tickets],
             "truncated": total_msgs > len(out), "total_messages": total_msgs}
@@ -1477,6 +1907,13 @@ def _page(name: str) -> HTMLResponse:
 @app.get("/")
 def index():
     return _page("index.html")
+
+
+if not IS_PROD:
+    @app.get("/widget-demo")
+    def widget_demo():
+        """開発用：EC サイトにチャットウィジェット（js/widget.js）を置いたときの動作確認ページ。"""
+        return _page("widget-demo.html")
 
 
 @app.get("/admin")

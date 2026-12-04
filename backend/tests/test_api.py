@@ -688,3 +688,523 @@ def test_wrong_then_correct_order_no_full_stack(client, monkeypatch):
     assert "メールアドレス" in r["reply"]
     assert "PVC手袋" in _turn(client, sid, "tanaka@example.com")["reply"]
     assert calls == []
+
+
+# ---------- EC サイトのチャットウィジェット（js/widget.js）・会話の復元（#28/#29） ----------
+
+def test_customer_page_embeddable_only_by_allowed_origins(client, monkeypatch):
+    monkeypatch.setattr(main, "EMBED_ALLOWED_ORIGINS", ["https://iimono.co.jp", "https://www.iimono.co.jp"])
+    r = client.get("/")
+    csp = r.headers["content-security-policy"]
+    assert "frame-ancestors 'self' https://iimono.co.jp https://www.iimono.co.jp" in csp
+    assert "x-frame-options" not in {k.lower() for k in r.headers}   # 許可リストを書けないので付けない
+    assert "script-src 'self'" in csp                                 # 他の制限はそのまま
+
+
+def test_admin_and_api_never_embeddable(client, monkeypatch):
+    monkeypatch.setattr(main, "EMBED_ALLOWED_ORIGINS", ["https://iimono.co.jp"])
+    for path in ("/admin/login", "/api/status", "/js/app.js"):
+        r = client.get(path)
+        assert "frame-ancestors 'none'" in r.headers["content-security-policy"], path
+        assert r.headers["x-frame-options"] == "DENY", path
+
+
+def test_customer_page_embed_default_self_only(client, monkeypatch):
+    monkeypatch.setattr(main, "EMBED_ALLOWED_ORIGINS", [])
+    assert "frame-ancestors 'self';" in client.get("/").headers["content-security-policy"] + ";"
+
+
+def test_embed_origins_parsing_rejects_invalid_values():
+    got = main._parse_origins("https://iimono.co.jp/, https://*.example.com  http://127.0.0.1:8001 "
+                              "javascript:alert(1) https://evil.com;script-src * 'unsafe-inline'")
+    assert got == ["https://iimono.co.jp", "https://*.example.com", "http://127.0.0.1:8001"]
+
+
+def test_widget_script_served(client):
+    r = client.get("/js/widget.js")
+    assert r.status_code == 200
+    assert "javascript" in r.headers["content-type"]
+    assert "?embed=1" in r.text
+
+
+def test_widget_demo_page_in_development(client):
+    r = client.get("/widget-demo")
+    assert r.status_code == 200
+    assert "/js/widget.js?v=" in r.text
+    assert "/css/widget-demo.css?v=" in r.text
+    assert "style=" not in r.text and "<style" not in r.text      # CSP（style-src 'self'）に反するインライン指定が無い
+
+
+def test_session_messages_restores_conversation(client):
+    sid = _new_session(client)
+    assert client.get(f"/api/sessions/{sid}/history").json() == {"messages": []}
+    res = _turn(client, sid, "送料はいくらですか？<b>x</b>")
+    msgs = client.get(f"/api/sessions/{sid}/history").json()["messages"]
+    assert [m["role"] for m in msgs] == ["user", "bot"]
+    assert msgs[0]["content"] == "送料はいくらですか？<b>x</b>"      # お客様の入力は原文（画面側でエスケープ）
+    assert msgs[1]["content"] == res["reply"]
+    assert msgs[1]["id"] == res["message_id"]
+    assert msgs[1]["solved"] is res["solved"] and msgs[1]["feedback"] is None
+    # 分析データ（処理フロー・意図など）は公開 API では返さない
+    assert all(set(m) <= {"id", "role", "content", "created_at", "solved", "feedback"} for m in msgs)
+
+
+def test_session_messages_reflects_feedback(client):
+    sid = _new_session(client)
+    res = _turn(client, sid, "送料はいくらですか？")
+    assert res["solved"]
+    client.post(f"/api/sessions/{sid}/feedback", json={"message_id": res["message_id"], "helpful": True})
+    bot = client.get(f"/api/sessions/{sid}/history").json()["messages"][-1]
+    assert bot["feedback"] == 1
+
+
+def test_session_messages_unknown_or_expired(client, monkeypatch):
+    assert client.get("/api/sessions/no-such-session/history").status_code == 404
+    sid = _new_session(client)
+    _turn(client, sid, "こんにちは")
+    with main.db() as conn:
+        conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?",
+                     (main.time.time() - (main.SESSION_RESUME_MINUTES * 60 + 5), sid))
+    assert client.get(f"/api/sessions/{sid}/history").status_code == 404
+    monkeypatch.setattr(main, "SESSION_RESUME_MINUTES", 0)              # 0 = 復元しない
+    assert client.get(f"/api/sessions/{_new_session(client)}/history").status_code == 404
+
+
+def test_session_messages_rate_limited(client):
+    sid = _new_session(client)
+    codes = [client.get(f"/api/sessions/{sid}/history").status_code for _ in range(31)]
+    assert codes[:30] == [200] * 30 and codes[30] == 429
+
+
+# ---------- v9：ナレッジの手動登録（取得分とは別に保存し、読み込み時に合わせる） ----------
+
+SHIP_Q = "送料はいくらですか？"
+
+
+def _faq_key(q):
+    return main.kb_manual.faq_key(q)
+
+
+def test_kb_manual_requires_admin(client):
+    assert client.get("/api/admin/knowledge/manual").status_code == 401
+    assert client.post("/api/admin/knowledge/manual", json={"kind": "add", "q": "Q", "a": "A"}).status_code == 401
+
+
+def test_kb_manual_add_is_used_for_answers(client):
+    _login(client)
+    r = client.post("/api/admin/knowledge/manual",
+                    json={"kind": "add", "q": "定休日はいつですか？", "a": "土日祝日です。<b>x</b>"})
+    assert r.status_code == 200, r.text
+    kb = client.get("/api/admin/knowledge").json()
+    assert kb["faqs"][0]["q"] == "定休日はいつですか？" and kb["faqs"][0]["source"] == "manual"
+    assert kb["manual"]["added"] == 1
+    prompt = main.kb_system_prompt()                                  # AI の根拠にも入る（優先の節）
+    assert prompt.index("## 店舗からの最新情報") < prompt.index("Q: 定休日はいつですか？") < prompt.index("## よくあるご質問")
+    res = _turn(client, _new_session(client), "定休日はいつですか？")
+    assert "土日祝日です。" in res["reply"]
+    assert "<b>x</b>" not in res["reply"] and "&lt;b&gt;" in res["reply"]   # 回答はテキストとしてエスケープ
+    assert "店舗登録の FAQ より</div>" in res["reply"]               # カテゴリ未入力なら「 · カテゴリ」を付けない
+
+
+def test_kb_manual_override_and_restore(client):
+    _login(client)
+    r = client.post("/api/admin/knowledge/manual",
+                    json={"kind": "override", "target_key": _faq_key(SHIP_Q), "a": "全国一律 800 円です。"})
+    assert r.status_code == 200, r.text
+    rid = r.json()["id"]
+    res = _turn(client, _new_session(client), SHIP_Q)
+    assert "全国一律 800 円です。" in res["reply"] and "店舗登録の FAQ より" in res["reply"]
+    items = client.get("/api/admin/knowledge/manual").json()["items"]
+    assert items[0]["target_q"] == SHIP_Q and "5,000円以上" in items[0]["target_a"] and not items[0]["missing"]
+    # 同じ FAQ に 2 つ目の設定は不可
+    assert client.post("/api/admin/knowledge/manual",
+                       json={"kind": "hide", "target_key": _faq_key(SHIP_Q)}).status_code == 409
+    # 無効にすると公式の回答に戻る → 削除しても同じ
+    assert client.patch(f"/api/admin/knowledge/manual/{rid}", json={"enabled": False}).status_code == 200
+    assert "5,000円以上" in _turn(client, _new_session(client), SHIP_Q)["reply"]
+    assert client.delete(f"/api/admin/knowledge/manual/{rid}").status_code == 200
+    assert client.get("/api/admin/knowledge/manual").json()["items"] == []
+
+
+def test_kb_manual_hide(client):
+    _login(client)
+    assert client.post("/api/admin/knowledge/manual",
+                       json={"kind": "hide", "target_key": _faq_key(SHIP_Q)}).status_code == 200
+    kb = client.get("/api/admin/knowledge").json()
+    assert SHIP_Q not in [f["q"] for f in kb["faqs"]] and kb["manual"]["hidden"] == 1
+    assert f"Q[送料について]: {SHIP_Q}" not in main.kb_system_prompt()   # FAQ 欄から消える（店舗情報ページの本文は別）
+
+
+def test_kb_manual_validation(client):
+    _login(client)
+    post = lambda body: client.post("/api/admin/knowledge/manual", json=body)
+    assert post({"kind": "add", "q": " ", "a": "A"}).status_code == 400
+    assert post({"kind": "add", "q": "Q", "a": "x" * 3001}).status_code == 422
+    assert post({"kind": "override", "target_key": "0000000000000000", "a": "A"}).status_code == 404
+    assert post({"kind": "override", "target_key": _faq_key(SHIP_Q), "a": ""}).status_code == 400
+    rid = post({"kind": "add", "q": "Q", "a": "A"}).json()["id"]
+    assert client.patch(f"/api/admin/knowledge/manual/{rid}", json={"a": ""}).status_code == 400
+    assert client.patch("/api/admin/knowledge/manual/99999", json={"a": "B"}).status_code == 404
+    assert client.delete("/api/admin/knowledge/manual/99999").status_code == 404
+
+
+def test_kb_manual_limit(client, monkeypatch):
+    _login(client)
+    monkeypatch.setattr(main.kb_manual, "MAX_ROWS", 1)
+    assert client.post("/api/admin/knowledge/manual", json={"kind": "add", "q": "Q1", "a": "A"}).status_code == 200
+    assert client.post("/api/admin/knowledge/manual", json={"kind": "add", "q": "Q2", "a": "A"}).status_code == 400
+
+
+def test_kb_manual_survives_recrawl(client, monkeypatch, tmp_path):
+    # 再取得（knowledge.json の置き換え）後も手動登録は残り、合わせ直される
+    import os
+    p = tmp_path / "knowledge.json"
+    data = json.loads(main.KB_PATH.read_text(encoding="utf-8"))
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(main, "KB_PATH", p)
+    _login(client)
+    client.post("/api/admin/knowledge/manual", json={"kind": "add", "q": "定休日はいつですか？", "a": "土日祝日です。"})
+    client.post("/api/admin/knowledge/manual",
+                json={"kind": "override", "target_key": _faq_key(SHIP_Q), "a": "全国一律 800 円です。"})
+    # 公式サイト側で送料の FAQ の質問文が変わった想定で再取得
+    for f in data["faqs"]:
+        if f["q"] == SHIP_Q:
+            f["q"] = "送料について教えてください"
+    data["crawled_at"] = "2099-01-01 00:00:00"
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.utime(p, (p.stat().st_atime, p.stat().st_mtime + 10))
+    kb = client.get("/api/admin/knowledge").json()
+    assert kb["crawled_at"] == "2099-01-01 00:00:00"
+    assert kb["faqs"][0]["q"] == "定休日はいつですか？"              # 追加分は残る
+    items = {r["kind"]: r for r in client.get("/api/admin/knowledge/manual").json()["items"]}
+    assert items["override"]["missing"] is True                     # 対象が見つからないことを表示できる
+    assert items["override"]["target_q"] == SHIP_Q
+
+
+# ---------- v10：👎 評価のある会話の絞り込み ----------
+
+def test_sessions_filter_by_bad_feedback(client):
+    _login(client)
+    s_bad, s_good, s_none = _new_session(client), _new_session(client), _new_session(client)
+    r_bad = _turn(client, s_bad, "送料はいくらですか？")
+    r_good = _turn(client, s_good, "送料はいくらですか？")
+    _turn(client, s_none, "送料はいくらですか？")
+    client.post(f"/api/sessions/{s_bad}/feedback", json={"message_id": r_bad["message_id"], "helpful": False})
+    client.post(f"/api/sessions/{s_good}/feedback", json={"message_id": r_good["message_id"], "helpful": True})
+
+    items = {s["id"]: s for s in client.get("/api/admin/sessions").json()["items"]}
+    assert (items[s_bad]["fb_bad"], items[s_good]["fb_bad"], items[s_none]["fb_bad"]) == (1, 0, 0)
+    only_bad = client.get("/api/admin/sessions?feedback=bad").json()["items"]
+    assert [s["id"] for s in only_bad] == [s_bad]
+    assert client.get("/api/admin/sessions?feedback=xxx").status_code == 422
+    st = client.get("/api/admin/stats").json()["stats"]
+    assert (st["feedback_bad"], st["feedback_count"], st["satisfaction"]) == (1, 2, 50)
+    # 会話詳細のメッセージに評価が入っている（管理画面が 👎 を表示する元データ）
+    bot = client.get(f"/api/admin/sessions/{s_bad}").json()["messages"][-1]
+    assert bot["role"] == "bot" and bot["meta"]["feedback"] == 0
+    assert bot["id"] == r_bad["message_id"]
+
+
+# ---------- v11：改善候補（TODO #19 の残り。👎・答えられなかった質問） ----------
+
+def _gap_setup(client):
+    """未識別 ×3（似た言い回し 2 + 別の質問 1）、👎 の FAQ 回答 ×1、対象外（挨拶・有人対応・入力待ち）を作る。"""
+    _login(client)
+    s1, s2, s3 = _new_session(client), _new_session(client), _new_session(client)
+    a = _turn(client, s1, "駐車場はありますか？")
+    b = _turn(client, s2, "駐車場ありますか")
+    c = _turn(client, s3, "ペットは連れて行けますか？")
+    d = _turn(client, s1, "送料はいくらですか？")
+    client.post(f"/api/sessions/{s1}/feedback", json={"message_id": d["message_id"], "helpful": False})
+    _turn(client, s2, "こんにちは")                     # 挨拶（solved=false だが候補にしない）
+    _turn(client, s2, "担当者と話したい")               # 有人対応
+    _turn(client, s3, "注文状況を確認したい")           # 注文番号の入力待ち
+    return {"s1": s1, "s2": s2, "s3": s3, "a": a["message_id"], "b": b["message_id"],
+            "c": c["message_id"], "d": d["message_id"]}
+
+
+def test_kb_gaps_requires_admin(client):
+    assert client.get("/api/admin/kb-gaps").status_code == 401
+    assert client.post("/api/admin/messages/review", json={"ids": [1], "status": "ignored"}).status_code == 401
+    assert client.post("/api/admin/kb-gaps/topics", json={}).status_code == 401
+
+
+def test_kb_gaps_definition_and_grouping(client):
+    ids = _gap_setup(client)
+    data = client.get("/api/admin/kb-gaps").json()
+    assert data["total"] == 4                               # 挨拶・有人対応・入力待ちは入らない
+    groups = data["items"]
+    top = groups[0]
+    assert top["count"] == 2 and top["unanswered"] == 2 and top["bad"] == 0
+    assert set(top["message_ids"]) == {ids["a"], ids["b"]}  # 似た言い回しは 1 行にまとまる
+    assert top["variant_count"] == 1
+    bad = next(g for g in groups if ids["d"] in g["message_ids"])
+    assert bad["bad"] == 1 and bad["near_faq"]["q"] == "送料はいくらですか？"
+    # 同じ文だけでまとめると別の行
+    text_groups = client.get("/api/admin/kb-gaps?group=text").json()["items"]
+    assert len(text_groups) == 4
+    # 種別の絞り込み
+    assert client.get("/api/admin/kb-gaps?kind=bad").json()["total"] == 1
+    assert client.get("/api/admin/kb-gaps?kind=unanswered").json()["total"] == 3
+    assert client.get("/api/admin/kb-gaps?group=xxx").status_code == 422
+
+
+def test_kb_gaps_period_filter(client):
+    ids = _gap_setup(client)
+    with main.db() as conn:                                  # 1 件を 40 日前にする
+        conn.execute("UPDATE messages SET created_at = created_at - 40 * 86400 WHERE id = ?", (ids["c"],))
+    assert client.get("/api/admin/kb-gaps?days=30").json()["total"] == 3
+    assert client.get("/api/admin/kb-gaps?days=0").json()["total"] == 4
+
+
+def test_review_ignore_and_reopen(client):
+    ids = _gap_setup(client)
+    r = client.post("/api/admin/messages/review", json={"ids": [ids["c"], 999999], "status": "ignored"})
+    assert r.json()["updated"] == 1                          # 存在しない ID は無視
+    assert ids["c"] not in sum((g["message_ids"] for g in client.get("/api/admin/kb-gaps").json()["items"]), [])
+    all_items = client.get("/api/admin/kb-gaps?status=all").json()["items"]
+    g = next(g for g in all_items if ids["c"] in g["message_ids"])
+    assert g["status"] == {"open": 0, "resolved": 0, "ignored": 1}
+    bot = client.get(f"/api/admin/sessions/{ids['s3']}").json()["messages"]
+    m = next(x for x in bot if x["id"] == ids["c"])
+    assert m["meta"]["review"]["status"] == "ignored" and m["gap"] == ["unanswered"]
+    client.post("/api/admin/messages/review", json={"ids": [ids["c"]], "status": "open"})
+    assert client.get("/api/admin/kb-gaps").json()["total"] == 4
+    assert client.post("/api/admin/messages/review", json={"ids": [], "status": "open"}).status_code == 422
+    assert client.post("/api/admin/messages/review", json={"ids": [1], "status": "done"}).status_code == 422
+
+
+def test_review_keeps_feedback_and_feedback_keeps_review(client):
+    ids = _gap_setup(client)
+    client.post("/api/admin/messages/review", json={"ids": [ids["d"]], "status": "ignored"})
+    client.post(f"/api/sessions/{ids['s1']}/feedback", json={"message_id": ids["d"], "helpful": False})
+    m = next(x for x in client.get(f"/api/admin/sessions/{ids['s1']}").json()["messages"] if x["id"] == ids["d"])
+    assert m["meta"]["feedback"] == 0 and m["meta"]["review"]["status"] == "ignored"
+
+
+def test_faq_from_gap_resolves_messages(client):
+    ids = _gap_setup(client)
+    r = client.post("/api/admin/knowledge/manual", json={
+        "kind": "add", "q": "駐車場はありますか？", "a": "店舗はございません（通販専門です）。",
+        "source_message_ids": [ids["a"], ids["b"]]})
+    assert r.status_code == 200
+    rid = r.json()["id"]
+    open_ids = sum((g["message_ids"] for g in client.get("/api/admin/kb-gaps").json()["items"]), [])
+    assert ids["a"] not in open_ids and ids["b"] not in open_ids
+    m = next(x for x in client.get(f"/api/admin/sessions/{ids['s1']}").json()["messages"] if x["id"] == ids["a"])
+    assert m["meta"]["review"] == {**m["meta"]["review"], "status": "resolved", "action": "faq_add", "manual_id": rid}
+    # 二期：手動登録の一覧に、もとになった質問が付く
+    row = next(x for x in client.get("/api/admin/knowledge/manual").json()["items"] if x["id"] == rid)
+    assert row["sources"]["count"] == 2
+    assert {i["question"] for i in row["sources"]["items"]} == {"駐車場はありますか？", "駐車場ありますか"}
+    # 編集（PATCH）でも対応済みにできる
+    r = client.patch(f"/api/admin/knowledge/manual/{rid}", json={"source_message_ids": [ids["c"]]})
+    assert r.status_code == 200
+    m = next(x for x in client.get(f"/api/admin/sessions/{ids['s3']}").json()["messages"] if x["id"] == ids["c"])
+    assert m["meta"]["review"]["action"] == "faq_edit"
+
+
+def test_override_from_bad_feedback_resolves(client):
+    ids = _gap_setup(client)
+    r = client.post("/api/admin/knowledge/manual", json={
+        "kind": "override", "target_key": _faq_key(SHIP_Q), "a": "全国一律 580 円です。",
+        "source_message_ids": [ids["d"]]})
+    assert r.status_code == 200
+    assert client.get("/api/admin/kb-gaps?kind=bad").json()["total"] == 0
+    assert client.get("/api/admin/kb-gaps?kind=bad&status=all").json()["total"] == 1
+
+
+def test_sessions_gap_filters_and_stats(client):
+    ids = _gap_setup(client)
+    get = lambda f: {s["id"] for s in client.get(f"/api/admin/sessions?feedback={f}").json()["items"]}
+    assert get("gaps_open") == {ids["s1"], ids["s2"], ids["s3"]}
+    assert get("bad_open") == {ids["s1"]}
+    assert get("unanswered_open") == {ids["s1"], ids["s2"], ids["s3"]}
+    items = {s["id"]: s for s in client.get("/api/admin/sessions").json()["items"]}
+    assert (items[ids["s1"]]["gaps_open"], items[ids["s2"]]["gaps_open"]) == (2, 1)
+    st = client.get("/api/admin/stats").json()["stats"]
+    assert (st["gaps_open"], st["feedback_bad_open"]) == (4, 1)
+    client.post("/api/admin/messages/review", json={"ids": [ids["d"]], "status": "resolved"})
+    assert get("bad_open") == set()
+    assert get("bad") == {ids["s1"]}                         # 「👎 すべて」は対応済みも含む
+    st = client.get("/api/admin/stats").json()["stats"]
+    assert (st["gaps_open"], st["feedback_bad_open"]) == (3, 0)
+
+
+def test_session_detail_marks_gap_kinds(client):
+    ids = _gap_setup(client)
+    msgs = client.get(f"/api/admin/sessions/{ids['s2']}").json()["messages"]
+    bots = [m for m in msgs if m["role"] == "bot"]
+    assert [m["gap"] for m in bots] == [["unanswered"], [], []]    # 未識別 / 挨拶 / 有人対応
+
+
+def test_llm_refusal_counts_as_unanswered(client, monkeypatch):
+    _login(client)
+    monkeypatch.setattr(main, "current_api_key", lambda: "sk-test")
+    monkeypatch.setattr(main, "_run_llm", lambda hist, simple: {
+        "text": "お答えできません", "raw": "お答えできません", "trace": [], "model": "m", "refusal": True})
+    sid = _new_session(client)
+    r = _turn(client, sid, "送料はいくらですか？")
+    assert r["source"] == "llm" and r["solved"] is False
+    items = client.get("/api/admin/kb-gaps").json()["items"]
+    assert items and items[0]["message_ids"] == [r["message_id"]] and items[0]["unanswered"] == 1
+
+
+def test_kb_gaps_ai_topics(client, monkeypatch):
+    ids = _gap_setup(client)
+    assert client.post("/api/admin/kb-gaps/topics", json={}).status_code == 400     # AI 未接続
+    sent = {}
+
+    def fake_claude(key, base, system, messages, max_tokens=1024):
+        sent["prompt"] = messages[0]["content"]
+        # 質問は件数順・同じ文は 1 回だけ。駐車場 2 件とペットを「来店」にまとめる
+        lines = sent["prompt"].splitlines()
+        nums = [int(l.split(".")[0]) for l in lines if "駐車場" in l or "ペット" in l]
+        return '```json\n{"groups":[{"topic":"来店について","ids":%s},{"topic":"x","ids":[99, true]}]}\n```' % nums
+
+    monkeypatch.setattr(main, "current_api_key", lambda: "sk-test")
+    monkeypatch.setattr(main, "call_claude", fake_claude)
+    r = client.post("/api/admin/kb-gaps/topics", json={"days": 30})
+    assert r.status_code == 200 and r.json()["classified"] == 3
+    assert len(sent["prompt"].splitlines()) == 4
+    groups = client.get("/api/admin/kb-gaps?group=ai").json()["items"]
+    top = groups[0]
+    assert top["label"] == "来店について" and top["count"] == 3
+    # 読み取れない出力は 502、保存済みの分類は変えない
+    monkeypatch.setattr(main, "call_claude", lambda *a, **k: "すみません")
+    assert client.post("/api/admin/kb-gaps/topics", json={}).status_code == 502
+    assert client.get("/api/admin/kb-gaps?group=ai").json()["items"][0]["label"] == "来店について"
+    assert client.delete("/api/admin/kb-gaps/topics").json()["ok"]
+    assert client.get("/api/admin/kb-gaps?group=ai").json()["items"][0]["label"] is None
+
+
+def test_kb_gaps_ai_masks_email(client, monkeypatch):
+    _login(client)
+    sid = _new_session(client)
+    _turn(client, sid, "taro@example.com に連絡してもらえますか")
+    sent = {}
+    monkeypatch.setattr(main, "current_api_key", lambda: "sk-test")
+    monkeypatch.setattr(main, "call_claude", lambda k, b, s, m, max_tokens=1024: sent.setdefault("p", m[0]["content"]) and '{"groups":[{"topic":"連絡","ids":[1]}]}')
+    client.post("/api/admin/kb-gaps/topics", json={})
+    assert "p" in sent and "taro@example.com" not in sent["p"] and main.EMAIL_MASK in sent["p"]
+
+
+# ---------- bug-list.md B7：接続テストは https のみ ----------
+
+def test_b7_settings_test_rejects_http(client, monkeypatch):
+    _login(client)
+    called = []
+    monkeypatch.setattr(main, "ENV_BASE_URL", "")          # 環境変数で決まっていると画面の URL は使わない
+    monkeypatch.setattr(main, "call_claude", lambda *a, **k: called.append(a) or "ok")
+    r = client.post("/api/admin/settings/test", json={"api_key": "sk-ant-test", "base_url": "http://evil.example.com"})
+    assert r.status_code == 400 and not called
+    r = client.post("/api/admin/settings/test", json={"api_key": "sk-ant-test", "base_url": "https://proxy.example.com"})
+    assert r.status_code == 200 and called[0][1] == "https://proxy.example.com"
+
+
+# ---------- B8：お客様の評価と管理画面の対応状況が同時に書いても消し合わない ----------
+
+def test_b8_feedback_and_review_concurrent(client):
+    import threading
+    _login(client)
+    mids = []
+    for _ in range(20):
+        sid = _new_session(client)
+        mids.append((sid, _turn(client, sid, "駐車場はありますか？")["message_id"]))
+
+    def fb(sid, mid):
+        client.post(f"/api/sessions/{sid}/feedback", json={"message_id": mid, "helpful": False})
+
+    def rv(mid):
+        with main.db() as conn:
+            main._set_review(conn, [mid], "ignored")
+
+    ths = []
+    for sid, mid in mids:
+        ths += [threading.Thread(target=fb, args=(sid, mid)), threading.Thread(target=rv, args=(mid,))]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    with main.db() as conn:
+        for _, mid in mids:
+            meta = json.loads(conn.execute("SELECT meta FROM messages WHERE id = ?", (mid,)).fetchone()[0])
+            assert meta["feedback"] == 0 and meta["review"]["status"] == "ignored"
+            assert "solved" in meta                                # 他のキーも残る
+
+
+def test_b8_feedback_unknown_message_404(client):
+    sid = _new_session(client)
+    r = client.post(f"/api/sessions/{sid}/feedback", json={"message_id": 999999, "helpful": True})
+    assert r.status_code == 404
+
+
+# ---------- B9：1 日の AI 上限を同時アクセスで超えない ----------
+
+def test_b9_daily_quota_is_atomic(client, monkeypatch):
+    import threading
+    monkeypatch.setattr(main, "LLM_DAILY_LIMIT", 5)
+    ok, ng = [], []
+
+    def hit():
+        try:
+            main.consume_daily_llm_quota()
+            ok.append(1)
+        except main.HTTPException:
+            ng.append(1)
+
+    ths = [threading.Thread(target=hit) for _ in range(30)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    assert len(ok) == 5 and len(ng) == 25
+    assert _llm_used_today() == 5
+
+
+# ---------- B10：AI のストリーミング回答中に切断されたら、途中までを AI 回答として保存する ----------
+
+def test_b10_stream_disconnect_saves_partial_llm(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_stream_llm", lambda h, s, info=None: iter(["駐車場は", "ございません", "。以上"]))
+    sid = _new_session(client)
+    pending, verified, history = main._load_turn_state(sid)
+    req = type("R", (), {"client": None})()
+    sse = lambda o: o
+    gen = main._stream_turn(sid, "駐車場はありますか？", req, pending, verified, history, sse)
+    assert next(gen)["type"] == "delta"
+    assert next(gen)["type"] == "delta"
+    gen.close()                                               # お客様が画面を閉じた
+    bot = client.get(f"/api/admin/sessions/{sid}", cookies=None)
+    _login(client)
+    bot = client.get(f"/api/admin/sessions/{sid}").json()["messages"][-1]
+    assert bot["source"] == "llm" and bot["content"] == "駐車場はございません"
+    assert bot["meta"]["raw"] == "駐車場はございません" and bot["meta"]["solved"] is False
+    assert _llm_used_today() == 1                              # 費用は発生しているので戻さない
+
+
+def test_b10_stream_disconnect_before_ai_text_keeps_rule(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_stream_llm", lambda h, s, info=None: iter(["x"]))
+    sid = _new_session(client)
+    pending, verified, history = main._load_turn_state(sid)
+    gen = main._stream_turn(sid, "駐車場はありますか？", type("R", (), {"client": None})(),
+                            pending, verified, history, lambda o: o)
+    gen.close()                                               # 何も受け取る前に切断（生成前）
+    _login(client)
+    msgs = client.get(f"/api/admin/sessions/{sid}").json()["messages"]
+    assert msgs == [] or msgs[-1]["source"] in ("rule", "faq")
+
+
+# ---------- B11：受付番号が重なってもチケットを捨てない ----------
+
+def test_b11_duplicate_ticket_id_is_renumbered(client, monkeypatch):
+    monkeypatch.setattr(main.engine.Engine, "_make_ticket",
+                        staticmethod(lambda reason, text: {"id": "TFIXED", "reason": reason, "detail": text}))
+    s1, s2 = _new_session(client), _new_session(client)
+    _turn(client, s1, "担当者と話したい")
+    _turn(client, s2, "担当者と話したい")
+    _login(client)
+    items = client.get("/api/admin/tickets").json()["items"]
+    assert len(items) == 2 and len({t["id"] for t in items}) == 2
+    assert {t["session_id"] for t in items} == {s1, s2}

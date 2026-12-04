@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import html
 import re
+import secrets
 import time
 import unicodedata
 from typing import Any, Optional
@@ -147,6 +148,15 @@ def number_attempt(text: str) -> Optional[str]:
     return None
 
 
+_EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+
+
+def extract_email(text: str) -> Optional[str]:
+    """文中のメールアドレス（最初の 1 つ）を返す。全角は半角にしてから探す（bug B2）。"""
+    m = _EMAIL_IN_TEXT.search(_nfkc(text))
+    return m.group(0) if m else None
+
+
 def order_no_from_attempt(text: str, *, force: bool = False) -> tuple[Optional[str], Optional[str]]:
     """(注文番号, 不正な番号) を返す。正しい 6 桁なら前者、番号らしいが 6 桁でなければ後者。"""
     no = extract_order_no(text, force=force)
@@ -170,6 +180,18 @@ INTENTS = [
     {"id": "thanks",      "name": "お礼・終了", "keywords": ["ありがとう", "助かりました", "以上です", "さようなら", "谢谢", "感谢", "再见"]},
 ]
 
+_ASCII_WORD = re.compile(r"[a-z0-9]+")
+
+
+def keyword_in(keyword: str, lower_text: str) -> bool:
+    """意図のキーワードが文中にあるか。英字だけのキーワード（hi・hello 等）は単語として一致したときだけ
+    （bug B1：「white」「shipping」の中の hi で挨拶と判定されていた）。日本語・中国語は部分一致。"""
+    k = keyword.lower()
+    if _ASCII_WORD.fullmatch(k):
+        return re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", lower_text) is not None
+    return k in lower_text
+
+
 # ③ 要件（AI一次回答）の「人が確認するところ」：
 #   返品・不良品・クレーム、および肌荒れ等の健康・安全に関わる相談は、
 #   AI に自動回答させず、必ず担当者へ引き継ぐ。
@@ -181,6 +203,39 @@ COMPLAINT_WORDS = [
 ]
 # v6：返金（払い戻し）の相談。チャットでは手続きせず、注文番号・本人確認も求めずに有人対応へ引き継ぐ。
 REFUND_WORDS = ["返金", "払い戻し", "払戻", "退款", "退钱"]
+
+# v8：返品・返金の「規定の確認」（「返品できますか？」等）は、公式 FAQ に一致すれば原文で答える（AI は使わない）。
+#   以前はこれらの語を含むだけで有人対応へ回され、FAQ「返品できますか？」の答えが表示されなかった。
+#   ・対象にしてよい語：POLICY_TOPIC_WORDS だけ（クレーム・苦情・壊れ・不具合 等が 1 語でもあれば従来どおり有人対応）
+#   ・疑問の形（POLICY_QUESTION_MARKS）で、申し出・実際の出来事の表現（INCIDENT_MARKS）や注文番号を含まないこと
+#   ・健康・お肌の相談（HEALTH_WORDS）は対象外。常に有人対応（安全のため）
+POLICY_TOPIC_WORDS = ["払い戻し", "不良品", "返品", "返金", "交換", "破損", "払戻", "退货", "退款", "换货", "次品", "破损"]
+POLICY_QUESTION_MARKS = ["？", "?", "ますか", "ですか", "でしょうか", "可能", "条件", "規定", "ルール", "場合",
+                         "どうなり", "どうすれば", "方法", "吗", "嗎", "可以", "能不能", "能否", "怎么", "如何", "政策", "规定"]
+INCIDENT_MARKS = [
+    # 申し出・依頼
+    "したい", "させて", "してください", "して下さい", "してほしい", "して欲しい", "お願い", "希望します", "申請",
+    # 実際に起きた出来事（過去・進行）
+    "ました", "ている", "ていた", "てる", "でした", "なった", "届い", "購入した", "買った", "注文した", "頼んだ",
+    "開けたら", "使ったら", "使用したら", "されて",
+    # 中国語
+    "我想", "我要", "想要", "要退", "帮我", "请帮", "给我", "收到", "买的", "买了", "已经", "申请", "到了",
+]
+
+
+def is_policy_question(text: str) -> bool:
+    """返品・返金について、自分の注文の申し出ではなく「規定の確認」をしている質問か（v8）。
+
+    迷う場合は False（＝従来どおり有人対応）に倒す。"""
+    rest = text
+    for w in POLICY_TOPIC_WORDS:
+        rest = rest.replace(w, "")
+    if any(w in rest for w in COMPLAINT_WORDS + REFUND_WORDS):
+        return False                       # クレーム・苦情・壊れ 等が含まれる
+    if any(w in text for w in INCIDENT_MARKS) or re.search(r"\d{4,}", text):
+        return False                       # 申し出・実際の出来事・注文番号らしい数字
+    return any(w in text for w in POLICY_QUESTION_MARKS)
+
 HEALTH_WORDS = [
     "肌荒れ", "かぶれ", "アレルギー", "発疹", "湿疹", "かゆみ", "かゆく", "皮膚", "やけど", "炎症",
     "健康被害", "体調", "アナフィラキシー",
@@ -321,6 +376,12 @@ def handling_of(handover: bool, new_pending: Optional[dict]) -> str:
     if new_pending and new_pending.get("need") == "email":
         return HANDLING_VERIFY
     return HANDLING_AUTO
+
+
+def new_ticket_id() -> str:
+    """チケットの受付番号。bug B11：以前は「ミリ秒＋時刻から作った小さな数」で、同じ瞬間に作ると重なりえた。
+    ミリ秒の時刻（並べ替え用）＋ 48 ビットの乱数にする（お客様には見せないので長さは問わない）。"""
+    return "T" + format(int(time.time() * 1000), "X") + secrets.token_hex(6).upper()
 
 
 def escape(s: Any) -> str:
@@ -535,7 +596,25 @@ class Engine:
         # AI に答えさせず必ず有人対応へ引き継ぐ。
         # v5 #1：スロット補完中も判定する（注文番号・メールアドレスの入力待ちでも引き継ぐ）。
         forced = self._forced_route(text)
-        if forced:
+        # v8：返品・返金の「規定の確認」で公式 FAQ に一致すれば、FAQ の原文で答える（AI には渡さない）
+        policy_faq = (self._policy_faq(text)
+                      if forced in ("complaint", "refund") and senti["label"] not in ("怒り", "ネガティブ") else None)
+        if policy_faq:
+            intent_info = {"id": "faq", "type": "faq", "name": "FAQ・" + policy_faq["q"], "faq": policy_faq,
+                           "confidence": 0.9, "hit": [policy_faq["category"]]}
+            trace.append({"step": "対応方針",
+                          "detail": _FORCED_DETAIL[forced] + "の規定の確認（申し出ではない）→ "
+                                    + ("店舗登録" if policy_faq.get("source") == "manual" else "公式")
+                                    + " FAQ の原文で回答"
+                                    "（AI は使わない・有人対応へは回さない）"})
+            result = self._kb_fallback(intent_info, lang)
+            result["text"] += t(lang,
+                                f'<div class="muted">ご購入済みの商品の返品・返金・不良品のご相談は、{self._form_link(lang)}から'
+                                "ご注文番号とご状況をお送りください。</div>",
+                                f'<div class="muted">已购商品的退货、退款或不良品咨询，请通过{self._form_link(lang)}'
+                                "提交订单号和具体情况。</div>")
+            pending = None
+        elif forced:
             intent_info = {"id": "human", "type": "intent", "name": _FORCED_NAME[forced],
                            "confidence": 1.0, "hit": [forced]}
             trace.append({"step": "対応方針",
@@ -562,9 +641,11 @@ class Engine:
                 # 別の質問（「送料はいくら？」等）は本人確認を抜けて通常どおり回答する。
                 # 識別できない入力は、回数に数えずにもう一度メールアドレスを求める。
                 # v6：番号だけの入力は注文番号の訂正として扱う（試行回数は引き継ぐ）。
-                new_no, bad = (None, None) if "@" in text else order_no_from_attempt(text)
-                if "@" in text:
-                    slots["email"] = text.strip()
+                has_at = "@" in _nfkc(text)            # 全角の「＠」も（bug B2）
+                new_no, bad = (None, None) if has_at else order_no_from_attempt(text)
+                if has_at:
+                    # bug B2：「メールは xx@example.com です」のように文中にあっても、アドレスの部分だけで照合する
+                    slots["email"] = extract_email(text) or text.strip()
                     slots["emailTries"] = slots.get("emailTries", 0) + 1   # v3 #3：試行回数
                 elif new_no:
                     slots["orderNo"] = new_no
@@ -673,7 +754,7 @@ class Engine:
         lower = text.lower()
         scored = []
         for it in INTENTS:
-            hit = [k for k in it["keywords"] if k.lower() in lower]
+            hit = [k for k in it["keywords"] if keyword_in(k, lower)]
             if hit:
                 scored.append({"type": "intent", "id": it["id"], "name": it["name"], "score": len(hit), "hit": hit})
         scored.sort(key=lambda x: x["score"], reverse=True)
@@ -806,8 +887,11 @@ class Engine:
         if intent_info["type"] == "faq":
             f = intent_info["faq"]
             ans = escape(f["a"]).replace("\n", "<br>")
+            # v9：管理画面で登録・差し替えた FAQ は「店舗登録」と表示する（公式サイトの原文と区別する）
+            src = (t(lang, "店舗登録の FAQ より", "来自店铺登记的 FAQ") if f.get("source") == "manual"
+                   else t(lang, "公式サイト FAQ より", "来自官网 FAQ"))
             return {"text": f'<div class="kb-q">Q：{escape(f["q"])}</div>{ans}'
-                            f'<div class="kb-src">📖 {t(lang, "公式サイト FAQ より", "来自官网 FAQ")} · {escape(f["category"])}</div>',
+                            f'<div class="kb-src">📖 {src}{" · " + escape(f["category"]) if f.get("category") else ""}</div>',
                     "solved": True, "source": "faq"}
         return {"text": t(lang, "以下の商品が見つかりました。", "为您找到以下商品。") + self._product_cards(intent_info["products"]),
                 "solved": True, "source": "faq"}
@@ -824,6 +908,21 @@ class Engine:
         if any(w in text for w in REFUND_WORDS):
             return "refund"
         return None
+
+    def _policy_faq(self, text: str) -> Optional[dict]:
+        """返品・返金の規定を確認する質問に一致する公式 FAQ（v8）。無ければ None（従来どおり有人対応）。
+
+        一致した FAQ 自体が返品・返金・キャンセル等の話題でなければ使わない（無関係な FAQ で答えない）。"""
+        if not is_policy_question(text):
+            return None
+        kb = self.kb.search(text)
+        f = kb["faq"]
+        if not f or kb["faq_score"] < FAQ_MIN:
+            return None
+        body = f.get("category", "") + f["q"] + f["a"]
+        if not any(w in body for w in ("返品", "交換", "返金", "不良", "破損", "キャンセル")):
+            return None
+        return f
 
     def _h_escalate(self, text: str, lang: str, kind: str) -> dict:
         # v7：お問い合わせフォームだけを案内する（受付番号・メールアドレス・オンライン応対の案内はしない）。
@@ -849,8 +948,7 @@ class Engine:
 
     @staticmethod
     def _make_ticket(reason: str, text: str) -> dict:
-        tid = "T" + format(int(time.time() * 1000), "X") + format(int(time.time_ns() % 46656), "X")
-        return {"id": tid, "reason": reason, "detail": text[:1000]}
+        return {"id": new_ticket_id(), "reason": reason, "detail": text[:1000]}
 
 
 # ============================================================

@@ -98,7 +98,8 @@
     else applyMobileView(depth ? "detail" : "list");
   }
   window.addEventListener("popstate", e => applyMobileView((e.state && e.state.adminView) || "list"));
-  mobileMQ.addEventListener("change", () => { if (!isMobile()) document.body.classList.remove("m-sheet"); });
+  const onMQ = () => { if (!isMobile()) document.body.classList.remove("m-sheet"); };
+  if (mobileMQ.addEventListener) mobileMQ.addEventListener("change", onMQ); else mobileMQ.addListener(onMQ);   // 古い Safari（bug B12 と同じ）
 
   // 会話を開く。スマートフォンでは会話ログ画面へ切り替え、最新メッセージまでスクロール
   async function openSessionView(id) {
@@ -169,6 +170,8 @@
     $("#st-questions").textContent = st.questions;
     $("#st-rate").textContent = st.solve_rate == null ? "-" : st.solve_rate + "%";
     $("#st-sat").textContent = st.satisfaction == null ? "-" : `${st.satisfaction}%（${st.feedback_count}件）`;
+    $("#gap-open-n").hidden = !st.gaps_open;                  // v11：未対応の改善候補の数（絞り込みの目安）
+    $("#gap-open-n").textContent = st.gaps_open ? `未対応 ${st.gaps_open}` : "";
     $("#st-llm").textContent = st.llm;
     $("#st-handover").textContent = st.handover;
     $("#st-tickets").textContent = st.open_tickets;
@@ -179,8 +182,9 @@
   async function loadSessions() {
     const q = $("#search").value.trim();
     const cat = $("#cat-filter").value;
+    const gapF = $("#gap-filter").value;
     let data;
-    try { data = await api("GET", "/api/admin/sessions?q=" + encodeURIComponent(q) + "&category=" + encodeURIComponent(cat)); }
+    try { data = await api("GET", "/api/admin/sessions?q=" + encodeURIComponent(q) + "&category=" + encodeURIComponent(cat) + "&feedback=" + encodeURIComponent(gapF)); }
     catch (e) { $("#session-list").innerHTML = `<li class="muted">${esc(e.message)}</li>`; return null; }
     if (Array.isArray(data.categories) && data.categories.length) categories = data.categories;
     renderCategoryOptions(catCounts);
@@ -194,9 +198,11 @@
           ${catBadge(s.category)}
           <span class="badge">${s.message_count} 件</span>
           ${s.llm_count ? `<span class="badge blue">AI ${s.llm_count}</span>` : ""}
+          ${s.fb_bad ? `<span class="badge red" title="お客様が「役に立たなかった」と評価した回答の数">👎 ${s.fb_bad}</span>` : ""}
+          ${s.gaps_open ? `<span class="badge orange" title="未対応の改善候補（👎・答えられなかった質問）の数">要改善 ${s.gaps_open}</span>` : ""}
           ${s.status === HANDOVER ? `<span class="badge orange">${HANDOVER}</span>` : ""}
         </div>
-      </li>`).join("") : `<li class="muted">${q || cat ? "一致する会話はありません" : "まだ会話がありません。右上の「▶ 自動デモ」または「お客様画面を開く」からお試しください"}</li>`;
+      </li>`).join("") : `<li class="muted">${q || cat || gapF ? "一致する会話はありません" : "まだ会話がありません。右上の「▶ 自動デモ」または「お客様画面を開く」からお試しください"}</li>`;
 
     document.querySelectorAll("#session-list li[data-id]").forEach(li => li.onclick = () => {
       $("#follow").checked = false;
@@ -206,7 +212,24 @@
     return data.items;
   }
 
-  async function openSession(id, keepSelection) {
+  // v11：改善候補（👎・答えられなかった）の表示と対応状況
+  const REVIEW_ACTION = { faq_add: "FAQ を追加", faq_override: "回答を上書き", faq_edit: "FAQ を修正", faq_hide: "FAQ を非表示", manual: "" };
+  function gapMark(m) {
+    const gap = m.gap || [];
+    const fb = m.meta ? m.meta.feedback : null;
+    if (!gap.length) return fb === 1 ? ` · <span class="badge">👍 役に立った</span>` : "";
+    const tags = (gap.includes("bad") ? `<span class="badge red">👎 役に立たなかった</span> ` : "")
+      + (gap.includes("unanswered") ? `<span class="badge orange">答えられなかった</span> ` : "");
+    const rv = m.meta && m.meta.review;
+    if (rv) {
+      const what = rv.status === "resolved" ? "対応済み" + (REVIEW_ACTION[rv.action] ? `（${REVIEW_ACTION[rv.action]}）` : "") : "対応不要";
+      return ` · <span class="gap-done">${tags}→ ${what}</span> <button class="gap-act" type="button" data-act="open" data-mid="${m.id}">未対応に戻す</button>`;
+    }
+    return ` · ${tags}<button class="fb-fix" type="button" data-mid="${m.id}">FAQ を登録・修正</button> `
+      + `<button class="gap-act" type="button" data-act="ignored" data-mid="${m.id}" title="FAQ で対応する必要がない（いたずら・業務外の質問など）">対応不要</button>`;
+  }
+
+  async function openSession(id, keepSelection, focusMid) {
     if (id !== currentId) { selectedMsgId = null; userPicked = false; }
     currentId = id;
     document.querySelectorAll("#session-list li").forEach(li => li.classList.toggle("active", li.dataset.id === id));
@@ -227,11 +250,15 @@
       const isBot = m.role === "bot";
       const body = isBot ? sanitizeHtml(m.content) : esc(m.content);   // bot はサニタイズ、お客様はテキスト表示
       const mcat = !isBot && m.meta ? m.meta.category : null;
+      // v10/v11：お客様の評価・改善候補。未対応なら「FAQ を登録・修正」「対応不要」ボタンを付ける
+      const fbMark = isBot ? gapMark(m) : "";
+      const gapOpen = isBot && (m.gap || []).length && !(m.meta && m.meta.review);
       const meta = isBot
-        ? `回答元：${SOURCE[m.source] || "-"}${m.meta && m.meta.solved ? " · 解決" : ""}`
+        ? `回答元：${SOURCE[m.source] || "-"}${m.meta && m.meta.solved ? " · 解決" : ""}${fbMark}`
         : [catBadge(mcat), m.intent && esc(m.intent), m.sentiment && m.sentiment !== "中立" && `<span class="senti">${esc(m.sentiment)}</span>`].filter(Boolean).join(" · ");
       // 要件 F-4：絞り込み中は、その分類のメッセージを強調表示
-      const hit = filterCat && mcat === filterCat ? "cat-hit" : "";
+      const hit = (filterCat && mcat === filterCat ? "cat-hit" : "") + (gapOpen ? " fb-bad" : "")
+        + (m.id === focusMid ? " flash" : "");
       return `<div class="msg ${isBot ? "bot" : "user clickable"} ${hit} ${m.id === selectedMsgId ? "selected" : ""}" data-mid="${m.id}">
         <div class="avatar">${isBot ? "AI" : "客"}</div>
         <div class="bubble-wrap">
@@ -241,11 +268,24 @@
       </div>`;
     }).join("");
     if (atBottom || !keepSelection) box.scrollTop = box.scrollHeight;
+    const focusEl = focusMid && box.querySelector(`.msg[data-mid="${focusMid}"]`);
+    if (focusEl) focusEl.scrollIntoView({ block: "center" });
 
     box.querySelectorAll(".msg.user").forEach(el => el.onclick = () => {
       userPicked = true;
       selectMessage(Number(el.dataset.mid));
       openSheet();
+    });
+    box.querySelectorAll(".fb-fix").forEach(b => b.onclick = ev => {
+      ev.stopPropagation();
+      openFaqFromMessage(Number(b.dataset.mid)).catch(e => alert(e.message));
+    });
+    box.querySelectorAll(".gap-act").forEach(b => b.onclick = async ev => {
+      ev.stopPropagation();
+      b.disabled = true;
+      try { await setReview([Number(b.dataset.mid)], b.dataset.act); } catch (e) { alert(e.message); }
+      await openSession(currentId, true);
+      loadStats();
     });
 
     // 既定では最新のお客様メッセージを分析表示
@@ -321,6 +361,39 @@
     refreshMonitor();
   };
   $("#follow").onchange = () => { if ($("#follow").checked) { userPicked = false; refreshMonitor(); } };
+  $("#gap-filter").onchange = () => {
+    $("#gap-filter").blur();
+    $("#gap-filter").classList.toggle("on", !!$("#gap-filter").value);
+    refreshMonitor();
+  };
+
+  // v11：改善候補の対応状況を変える（resolved / ignored / open）
+  const setReview = (ids, status) => api("POST", "/api/admin/messages/review", { ids, status });
+
+  // v10：👎 と評価された回答から FAQ を登録・修正する。
+  // 一致した FAQ があればそれを（公式なら回答を上書き、手動登録なら編集）、無ければ質問を入れた新規追加を開く。
+  const htmlToText = html => {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = sanitizeHtml(String(html ?? "").replace(/<br\s*\/?>/gi, "\n"));
+    return tpl.content.textContent.trim();
+  };
+  async function openFaqFromMessage(botMid) {
+    const msgs = sessionCache ? sessionCache.messages : [];
+    const i = msgs.findIndex(m => m.id === botMid);
+    const bot = msgs[i];
+    const user = i > 0 && msgs[i - 1].role === "user" ? msgs[i - 1] : null;
+    if (!bot || !user) throw new Error("対象のメッセージが見つかりません");
+    if (!kbData) await loadKnowledge();
+    if (!kbData) throw new Error("ナレッジベースを読み込めませんでした");
+    const context = { question: user.content, answer: htmlToText(bot.content),
+                      title: (bot.gap || []).includes("bad") ? "👎 と評価された回答" : "答えられなかった質問" };
+    const sourceIds = [botMid];                 // v11：保存したらこの回答を「対応済み」にする
+    const faqQ = (user.intent || "").startsWith("FAQ・") ? user.intent.slice(4) : null;
+    const f = faqQ && kbData.faqs.find(x => x.q === faqQ);
+    if (f && f.source === "manual" && f.manual_id) return openKbDialog({ mode: "edit", id: f.manual_id, context, sourceIds });
+    if (f && f.key) return openKbDialog({ mode: "override", key: f.key, context, sourceIds });
+    openKbDialog({ mode: "add", q: user.content, context, sourceIds });
+  }
 
   // 自動更新（該当タブを表示中、かつページが表示されているときのみ）
   setInterval(() => {
@@ -442,14 +515,70 @@
   // ナレッジベース
   // ============================================================
   let kbData = null;
+  let kbManual = [];             // v9：手動登録（追加・上書き・非表示）
+  const nl2br = s => esc(s).replace(/\n/g, "<br>");
 
   async function loadKnowledge() {
-    try { kbData = await api("GET", "/api/admin/knowledge"); } catch (e) { $("#kb-meta").textContent = e.message; return; }
+    try {
+      [kbData, kbManual] = await Promise.all([
+        api("GET", "/api/admin/knowledge"),
+        api("GET", "/api/admin/knowledge/manual").then(r => r.items),
+      ]);
+    } catch (e) { $("#kb-meta").textContent = e.message; return; }
+    loadGaps();
     $("#kb-source").textContent = $("#kb-source").href = kbData.source || "-";
-    $("#kb-meta").textContent = kbData.crawled_at
+    const mn = kbData.manual || {};
+    $("#kb-meta").textContent = (kbData.crawled_at
       ? `取得日時 ${kbData.crawled_at} · FAQ ${kbData.faqs.length} 件 · 商品 ${kbData.products.length} 件 · 店舗情報 ${kbData.pages.length} ページ`
-      : "まだ取得していません。右のボタンから取得してください";
+      : "まだ取得していません。右のボタンから取得してください")
+      + ` · 手動：追加 ${mn.added || 0} / 上書き ${mn.overridden || 0} / 非表示 ${mn.hidden || 0}`;
     renderKnowledge();
+  }
+
+  // FAQ 1 件の表示。取得分には「回答を上書き」「非表示」、手動分には「編集」「削除」等を付ける
+  function faqItem(f) {
+    let badge = "", actions = "";
+    if (f.source === "manual" && f.overridden) {
+      badge = `<span class="badge orange">上書き</span> `;
+      actions = `<button data-kb="edit" data-id="${f.manual_id}">上書きを編集</button>
+                 <button data-kb="delete" data-id="${f.manual_id}" data-confirm="上書きをやめて、公式サイトの回答に戻しますか？">元に戻す</button>`;
+    } else if (f.source === "manual") {
+      badge = `<span class="badge blue">手動追加</span> `;
+      actions = `<button data-kb="edit" data-id="${f.manual_id}">編集</button>
+                 <button class="danger" data-kb="delete" data-id="${f.manual_id}" data-confirm="この FAQ を削除しますか？">削除</button>`;
+    } else {
+      actions = `<button data-kb="override" data-key="${esc(f.key)}">回答を上書き</button>
+                 <button data-kb="hide" data-key="${esc(f.key)}">非表示にする</button>`;
+    }
+    const cat = f.category ? `<span class="badge">${esc(f.category)}</span> ` : "";   // カテゴリは任意
+    const src = f.manual_id ? sourcesHtml(kbManual.find(r => r.id === f.manual_id)) : "";
+    return `<details><summary>${badge}${cat}${esc(f.q)}</summary>
+      <p>${nl2br(f.a)}</p>${src}<div class="kb-actions">${actions}</div></details>`;
+  }
+
+  // v11（二期）：手動登録のもとになった改善候補（お客様の質問）
+  function sourcesHtml(r) {
+    const src = r && r.sources;
+    if (!src || !src.count) return "";
+    return `<div class="kb-sources muted"><b>改善候補から登録（${src.count} 件）：</b>`
+      + src.items.map(i => `<a href="#" class="gap-goto" data-sid="${esc(i.session_id)}" data-mid="${i.mid}">「${esc(i.question)}」</a>`).join(" ")
+      + (src.count > src.items.length ? ` ほか ${src.count - src.items.length} 件` : "") + `</div>`;
+  }
+
+  const KIND_LABEL = { add: ["手動追加", "blue"], override: ["上書き", "orange"], hide: ["非表示", ""] };
+  function manualItem(r) {
+    const [label, cls] = KIND_LABEL[r.kind];
+    const title = r.kind === "add" ? r.q : r.target_q;
+    const state = (r.missing ? ` <span class="badge red">元の FAQ が見つかりません</span>` : "")
+      + (r.enabled ? "" : ` <span class="badge">無効</span>`);
+    const body = r.kind === "hide" ? `<p class="muted">この公式 FAQ はお客様への回答・AI の根拠に使いません。</p>`
+      : (r.kind === "override" ? `<p class="muted">元の回答：${nl2br(r.target_a || "（取得分に見つかりません）")}</p>` : "")
+        + `<p>${nl2br(r.a)}</p>`;
+    const toggle = `<button data-kb="toggle" data-id="${r.id}">${r.enabled ? "無効にする" : "有効にする"}</button>`;
+    const edit = r.kind === "hide" ? "" : `<button data-kb="edit" data-id="${r.id}">編集</button>`;
+    return `<details class="${r.enabled ? "" : "off"}"><summary><span class="badge ${cls}">${label}</span>${state} ${esc(title)}</summary>
+      ${body}${sourcesHtml(r)}<p class="muted">更新 ${fmt(r.updated_at)}</p>
+      <div class="kb-actions">${edit}${toggle}<button class="danger" data-kb="delete" data-id="${r.id}" data-confirm="この手動登録を削除しますか？">削除</button></div></details>`;
   }
 
   function renderKnowledge() {
@@ -458,9 +587,12 @@
     const faqs = kbData.faqs.filter(f => m(f.q + f.a + f.category));
     const prods = kbData.products.filter(p => m(p.name + p.description + p.categories.join("")));
     const pages = kbData.pages.filter(p => m(p.title + p.text));
+    const manual = kbManual.filter(r => m(r.q + r.a + r.category + r.target_q));
     $("#kb-faq-n").textContent = faqs.length;
     $("#kb-prod-n").textContent = prods.length;
-    $("#kb-faqs").innerHTML = faqs.map(f => `<details><summary><span class="badge">${esc(f.category)}</span> ${esc(f.q)}</summary><p>${esc(f.a).replace(/\n/g, "<br>")}</p></details>`).join("") || `<p class="muted">なし</p>`;
+    $("#kb-manual-n").textContent = manual.length;
+    $("#kb-faqs").innerHTML = faqs.map(faqItem).join("") || `<p class="muted">なし</p>`;
+    $("#kb-manual").innerHTML = manual.map(manualItem).join("") || `<p class="muted">まだありません。FAQ 欄の「＋ FAQ を追加」や、各 FAQ の「回答を上書き」「非表示にする」から登録できます。</p>`;
     $("#kb-products").innerHTML = prods.map(p => `<details><summary>${esc(p.name)} <b class="price">${esc(p.price)}</b></summary>
       <p class="muted">${esc(p.categories.join(" / "))} · ${Object.entries(p.options).map(([k, v]) => esc(k + "：" + v.join("/"))).join(" ")} · <a href="${esc(p.url)}" target="_blank" rel="noopener">商品ページ ↗</a></p>
       <p>${esc(p.description).replace(/\n/g, "<br>")}</p></details>`).join("") || `<p class="muted">なし</p>`;
@@ -468,6 +600,194 @@
   }
 
   $("#kb-search").oninput = () => kbData && renderKnowledge();
+
+  // ---------- v11：改善候補（👎・答えられなかった質問） ----------
+  let gaps = [];
+  let gapSeq = 0;
+  async function loadGaps() {
+    const qs = ["status", "kind", "days", "group"].map(k => `${k}=${encodeURIComponent($("#gap-" + k).value)}`).join("&");
+    const seq = ++gapSeq;
+    let data;
+    try { data = await api("GET", "/api/admin/kb-gaps?" + qs); }
+    catch (e) { $("#gap-list").innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+    if (seq !== gapSeq) return;                  // 条件を続けて変えたときは最後の結果だけ表示
+    gaps = data.items;
+    $("#gap-ai").disabled = !data.llm_enabled;
+    $("#gap-ai").title = data.llm_enabled ? "今の条件の質問を AI に送り、内容ごとに分類します（AI モデルを 1 回呼び出します）" : "AI モデルが未接続です";
+    $("#gap-n").textContent = data.total + (data.truncated ? "+" : "");
+    const aiNote = $("#gap-group").value === "ai" && !data.topics
+      ? `<p class="muted">まだ AI で分類していません。「AI で分類」を押すと、内容の近い質問がまとまります（未分類の質問は言い回しの近さでまとめます）。</p>` : "";
+    $("#gap-list").innerHTML = aiNote + (gaps.map(gapItem).join("")
+      || `<p class="muted">${$("#gap-status").value === "open" ? "未対応の改善候補はありません 🎉" : "この期間の改善候補はありません"}</p>`);
+  }
+
+  function gapItem(g, i) {
+    const st = g.status;
+    const open = st.open > 0;
+    const kinds = (g.bad ? `<span class="badge red">👎 ${g.bad}</span> ` : "") + (g.unanswered ? `<span class="badge orange">答えられなかった ${g.unanswered}</span> ` : "");
+    const state = !open ? `<span class="badge">${st.resolved ? "対応済み" : "対応不要"}</span> `
+      : (st.resolved || st.ignored ? `<span class="badge">一部対応済み ${st.resolved + st.ignored}</span> ` : "");
+    const label = g.label ? `<div class="gap-label">${esc(g.label)}</div>` : "";
+    const variants = g.variants.length
+      ? `<div class="muted">ほかの言い方：${g.variants.map(v => "「" + esc(v) + "」").join(" ")}${g.variant_count > g.variants.length ? ` ほか ${g.variant_count - g.variants.length} 件` : ""}</div>` : "";
+    const nf = g.near_faq;
+    const near = nf ? `<div class="muted">近い FAQ：${nf.source === "manual" ? `<span class="badge blue">手動</span> ` : ""}${esc(nf.q)}</div>` : "";
+    const acts = [`<button data-gap="view" data-i="${i}">会話を見る</button>`];
+    if (open) {
+      acts.push(`<button class="primary" data-gap="add" data-i="${i}">FAQ を追加</button>`);
+      if (nf) acts.push(`<button data-gap="fix" data-i="${i}" title="近い FAQ の回答を直して対応します">近い FAQ を修正</button>`);
+      acts.push(`<button data-gap="ignored" data-i="${i}" title="FAQ で対応する必要がない（いたずら・業務外の質問など）">対応不要</button>`);
+    }
+    if (st.resolved || st.ignored) acts.push(`<button data-gap="open" data-i="${i}">未対応に戻す</button>`);
+    return `<div class="gap-item ${open ? "" : "off"}">
+      ${label}
+      <div class="gap-q"><b class="gap-count">${g.count}</b> <span class="gap-text">${esc(g.question)}</span></div>
+      <div class="gap-meta">${state}${kinds}<span class="muted">最終 ${fmt(g.last_at)}</span></div>
+      ${variants}${near}
+      <div class="kb-actions">${acts.join("")}</div>
+    </div>`;
+  }
+
+  // 改善候補から開く FAQ 登録：保存すると、まとめた質問すべてを「対応済み」にする
+  function openFaqFromGap(g, mode) {
+    const ids = g.message_ids;          // 対応済みのものを含めても、そのまま「対応済み」で上書きされるだけ
+    const context = { title: `改善候補（${g.count} 件）`, question: g.question, variants: g.variants };
+    const nf = g.near_faq;
+    if (mode === "fix" && nf) {
+      if (nf.source === "manual" && nf.manual_id) return openKbDialog({ mode: "edit", id: nf.manual_id, context, sourceIds: ids });
+      if (nf.key) return openKbDialog({ mode: "override", key: nf.key, context, sourceIds: ids });
+    }
+    openKbDialog({ mode: "add", q: g.question, context, sourceIds: ids });
+  }
+
+  function gotoMessage(sid, mid) {
+    $("#follow").checked = false;
+    showTab("monitor");
+    openSession(sid, false, mid).then(() => {
+      if (isMobile() && !inDetail()) pushView("detail", 1);
+    });
+  }
+
+  for (const k of ["status", "kind", "days", "group"]) $("#gap-" + k).onchange = () => loadGaps();
+  $("#gap-list").addEventListener("click", async ev => {
+    const btn = ev.target.closest("button[data-gap]");
+    if (!btn) return;
+    const g = gaps[Number(btn.dataset.i)];
+    if (!g) return;
+    const act = btn.dataset.gap;
+    if (act === "view") return gotoMessage(g.latest.session_id, g.latest.mid);
+    if (act === "add" || act === "fix") return openFaqFromGap(g, act);
+    if (act === "ignored" && !confirm(`「${g.question}」${g.count > 1 ? `ほか ${g.count - 1} 件` : ""}を「対応不要」にしますか？`)) return;
+    btn.disabled = true;
+    try { await setReview(g.message_ids, act); } catch (e) { alert(e.message); btn.disabled = false; return; }
+    loadGaps();
+    loadStats();
+  });
+  $("#gap-ai").onclick = async () => {
+    const btn = $("#gap-ai");
+    if (!confirm("今の条件（対応状況・種別・期間）の質問を AI モデルに送り、内容ごとに分類しますか？（AI を 1 回呼び出します。メールアドレスは伏せて送ります）")) return;
+    btn.disabled = true; btn.textContent = "分類中…";
+    try {
+      const r = await api("POST", "/api/admin/kb-gaps/topics",
+        { status: $("#gap-status").value, kind: $("#gap-kind").value, days: Number($("#gap-days").value) });
+      $("#gap-group").value = "ai";
+      if (!r.classified) alert("分類する質問がありません");
+      await loadGaps();
+    } catch (e) { alert(e.message); }
+    finally { btn.textContent = "AI で分類"; btn.disabled = false; }
+  };
+  // 手動登録欄の「改善候補から登録」のリンク → その会話を開く
+  $("#tab-knowledge").addEventListener("click", ev => {
+    const a = ev.target.closest("a.gap-goto");
+    if (!a) return;
+    ev.preventDefault();
+    gotoMessage(a.dataset.sid, Number(a.dataset.mid));
+  });
+
+  // ---------- v9：手動登録の編集 ----------
+  const dlg = $("#kb-dialog");
+  let dlgTarget = null;          // { mode: "add" | "override" | "edit", id?, key? }
+
+  function openKbDialog(target) {
+    dlgTarget = target;
+    const row = target.id ? kbManual.find(r => r.id === target.id) : null;
+    const kind = row ? row.kind : target.mode;
+    const orig = kind === "override"
+      ? (row ? { q: row.target_q, a: row.target_a || "" } : kbData.faqs.find(f => f.key === target.key))
+      : null;
+    $("#kb-dlg-title").textContent = row ? "手動登録を編集" : (kind === "override" ? "回答を上書き" : "FAQ を追加");
+    // v10：👎 の回答から開いたときは、お客様の質問と評価された回答を参考に表示する
+    const ctx = target.context;
+    const ctxHtml = ctx ? `<b>${esc(ctx.title || "👎 と評価された回答")}</b><p>お客様：${esc(ctx.question)}</p>`
+      + (ctx.variants && ctx.variants.length ? `<p class="muted">ほかの言い方：${ctx.variants.map(v => "「" + esc(v) + "」").join(" ")}</p>` : "")
+      + (ctx.answer ? `<p class="muted">${esc(ctx.answer)}</p>` : "")
+      + (target.sourceIds && target.sourceIds.length ? `<p class="muted">保存すると、この${target.sourceIds.length > 1 ? ` ${target.sourceIds.length} 件の` : ""}質問を「対応済み」にします。</p>` : "") : "";
+    const origHtml = orig ? `<b>公式サイトの FAQ</b><p>Q：${esc(orig.q)}</p><p class="muted">${esc(orig.a)}</p>` : "";
+    $("#kb-dlg-orig").hidden = !(orig || ctx);
+    // 一致した FAQ とお客様の質問の内容が違うこともある → 新規追加に切り替えられるようにする
+    $("#kb-dlg-switch").hidden = !(ctx && kind !== "add");
+    $("#kb-dlg-orig").innerHTML = ctxHtml + (ctxHtml && origHtml ? "<hr>" : "") + origHtml;
+    $("#kb-f-q-wrap").hidden = kind !== "add";
+    $("#kb-f-cat").value = row ? row.category : "";
+    $("#kb-f-q").value = row ? row.q : (target.q || "");
+    $("#kb-f-a").value = row ? row.a : (orig ? orig.a : "");
+    $("#kb-f-enabled").checked = row ? row.enabled : true;
+    $("#kb-dlg-error").hidden = true;
+    dlg.showModal();
+    (kind === "add" && !target.q ? $("#kb-f-q") : $("#kb-f-a")).focus();
+  }
+
+  $("#kb-add").onclick = () => openKbDialog({ mode: "add" });
+  $("#kb-dlg-cancel").onclick = () => dlg.close();
+  $("#kb-dlg-switch").onclick = () => {
+    const ctx = dlgTarget && dlgTarget.context;
+    dlg.close();
+    openKbDialog({ mode: "add", q: ctx ? ctx.question : "", context: ctx, sourceIds: dlgTarget && dlgTarget.sourceIds });
+  };
+
+  $("#kb-form").onsubmit = async ev => {
+    ev.preventDefault();
+    const body = { category: $("#kb-f-cat").value, a: $("#kb-f-a").value, enabled: $("#kb-f-enabled").checked };
+    if (!$("#kb-f-q-wrap").hidden) body.q = $("#kb-f-q").value;
+    if (dlgTarget.sourceIds && dlgTarget.sourceIds.length) body.source_message_ids = dlgTarget.sourceIds;
+    try {
+      if (dlgTarget.id) await api("PATCH", `/api/admin/knowledge/manual/${dlgTarget.id}`, body);
+      else await api("POST", "/api/admin/knowledge/manual", { ...body, kind: dlgTarget.mode, target_key: dlgTarget.key });
+      dlg.close();
+      await loadKnowledge();
+      if (body.source_message_ids) {             // v11：対応済みになったので監視画面の表示・件数も更新
+        loadStats();
+        if (currentId && activeTab === "monitor") openSession(currentId, true);
+      }
+    } catch (e) {
+      $("#kb-dlg-error").textContent = e.message;
+      $("#kb-dlg-error").hidden = false;
+    }
+  };
+
+  // FAQ 欄・手動登録欄のボタン（イベント委譲。CSP のためインラインの onclick は使わない）
+  $("#tab-knowledge").addEventListener("click", async ev => {
+    const btn = ev.target.closest("button[data-kb]");
+    if (!btn) return;
+    const { kb: action, confirm: msg } = btn.dataset;
+    const id = btn.dataset.id ? Number(btn.dataset.id) : null;
+    if (msg && !confirm(msg)) return;
+    try {
+      if (action === "override") return openKbDialog({ mode: "override", key: btn.dataset.key });
+      if (action === "edit") return openKbDialog({ mode: "edit", id });
+      btn.disabled = true;
+      if (action === "hide") {
+        if (!confirm("この公式 FAQ を非表示にしますか？（お客様への回答・AI の根拠に使わなくなります。手動登録欄から元に戻せます）")) { btn.disabled = false; return; }
+        await api("POST", "/api/admin/knowledge/manual", { kind: "hide", target_key: btn.dataset.key });
+      } else if (action === "toggle") {
+        const r = kbManual.find(x => x.id === id);
+        await api("PATCH", `/api/admin/knowledge/manual/${id}`, { enabled: !r.enabled });
+      } else if (action === "delete") {
+        await api("DELETE", `/api/admin/knowledge/manual/${id}`);
+      }
+      await loadKnowledge();
+    } catch (e) { alert(e.message); btn.disabled = false; }
+  });
 
   $("#kb-crawl").onclick = async () => {
     if (!confirm("iimono.co.jp の FAQ・商品・店舗情報を再取得しますか？（約 1 分かかります）")) return;

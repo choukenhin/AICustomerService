@@ -17,8 +17,39 @@
   let brand = { name: "いいもの本舗", botName: "AIサポート" };
   let busy = false;
 
-  function time() {
-    return new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+  const params = new URLSearchParams(location.search);
+  const DEMO = params.get("demo") === "1";
+
+  // ---------- EC サイトのチャットウィジェット（js/widget.js）の中で表示されているとき：/?embed=1 ----------
+  const EMBED = params.get("embed") === "1" && window.parent !== window;
+  if (EMBED) document.body.classList.add("embed");
+  // 親ページ（EC サイト）への連絡。中身は種類だけ（会話内容は送らない）なので宛先は限定しない。
+  // 埋め込める親ページ自体はサーバーの CSP frame-ancestors（EMBED_ALLOWED_ORIGINS）で制限している。
+  function notifyParent(type) {
+    if (EMBED) window.parent.postMessage({ type }, "*");
+  }
+  const canHover = window.matchMedia("(hover: hover)").matches;   // スマートフォンでは自動フォーカスしない（キーボードが出るため）
+  if (EMBED) {
+    $("#close").onclick = () => notifyParent("ais:close");
+    document.addEventListener("keydown", e => { if (e.key === "Escape") notifyParent("ais:close"); });
+    window.addEventListener("message", e => {
+      if (e.source === window.parent && e.data && e.data.type === "ais:open" && canHover) input.focus();
+    });
+    $("#privacy-more").onclick = () => document.body.classList.add("privacy-open");
+  }
+
+  // ---------- 会話の復元（#28）：再読み込み・EC サイト内のページ移動後も、同じタブなら会話を続ける ----------
+  const SID_KEY = "ais-session";
+  function saveSid(id) {
+    try { id ? sessionStorage.setItem(SID_KEY, id) : sessionStorage.removeItem(SID_KEY); } catch (e) {}
+  }
+  function savedSid() {
+    try { return sessionStorage.getItem(SID_KEY); } catch (e) { return null; }
+  }
+
+  function time(ts) {
+    const d = ts ? new Date(ts * 1000) : new Date();
+    return d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
   }
 
   function escapeHtml(s) {
@@ -41,20 +72,22 @@
     try { data = await res.json(); } catch (e) {}
     if (!res.ok) {
       const d = data && data.detail;
-      throw new Error(typeof d === "string" ? d : `バックエンドエラー（HTTP ${res.status}）`);
+      const err = new Error(typeof d === "string" ? d : `バックエンドエラー（HTTP ${res.status}）`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
 
   // html は 2 種類：お客様の入力（escapeHtml 済みの文字列）と、サーバー生成の返信 HTML（信頼できる）。
-  function addMsg(role, html, quick) {
+  function addMsg(role, html, quick, ts) {
     const div = document.createElement("div");
     div.className = "msg " + role;
     div.innerHTML = `
       <div class="avatar">${role === "bot" ? "AI" : "私"}</div>
       <div class="bubble-wrap">
         <div class="bubble">${html}</div>
-        <div class="time">${time()}</div>
+        <div class="time">${time(ts)}</div>
       </div>`;
     if (quick && quick.length) {
       const q = document.createElement("div");
@@ -84,6 +117,8 @@
   async function send(text) {
     text = (text ?? input.value).trim();
     if (!text || busy) return;
+    // bug B6：会話の作成に失敗していたら、送信の前にもう一度作る
+    if (online && !sessionId) await createSession();
     if (!online || !sessionId) {
       addMsg("user", escapeHtml(text));
       addMsg("bot", "申し訳ございません。ただいまサービスに接続できません。少し時間をおいて、ページを再読み込みしてください。");
@@ -99,8 +134,17 @@
     } catch (e) {
       // ストリーミングが使えない／開始前に失敗 → 通常の /turn にフォールバック
       try {
-        const res = await api("POST", `/api/sessions/${encodeURIComponent(sessionId)}/turn`, { text });
+        let res, renewed = false;
+        try {
+          res = await api("POST", `/api/sessions/${encodeURIComponent(sessionId)}/turn`, { text });
+        } catch (e1) {
+          // bug B5：ページを開いたまま時間が経ち、会話がサーバーで削除されていた（404）→ 新しい会話でもう一度送る
+          if (e1.status !== 404 || !(await createSession())) throw e1;
+          renewed = true;
+          res = await api("POST", `/api/sessions/${encodeURIComponent(sessionId)}/turn`, { text });
+        }
         if (typing.isConnected) typing.remove();
+        if (renewed) addMsg("bot", "前回の会話の有効期限が切れたため、新しい会話としてお受けしました。");
         finishBot(addMsg("bot", "", null), res);
       } catch (e2) {
         if (typing.isConnected) typing.remove();
@@ -128,6 +172,7 @@
       wrap.appendChild(q);
     }
     if (res.solved && res.message_id) addFeedback(div, res.message_id);
+    notifyParent("ais:bot");                    // チャットウィジェットが閉じていれば、ボタンに未読の印を出す
     // v7：有人対応はお問い合わせフォームの案内だけなので、ヘッダーの状態（オンライン）は切り替えない
   }
 
@@ -213,13 +258,42 @@
       ["送料はいくら？", "いつ発送されますか？", "食品に使える手袋は？", "PVC手袋とニトリル手袋の違い", "注文照会", "有人対応"]);
   }
 
+  function showStatus() {
+    $("#status").innerHTML = online ? `<i class="dot"></i>オンライン` : `<i class="dot gray"></i>オフライン`;
+  }
+
+  // 会話を作る。失敗したら sessionId を空にする（bug B6：以前は古い会話 ID が残り、新しい会話のつもりで古い会話に書き込んでいた）
+  async function createSession() {
+    try { sessionId = (await api("POST", "/api/sessions")).id; }
+    catch (e) { console.warn(e); sessionId = null; }
+    saveSid(sessionId);
+    return !!sessionId;
+  }
+
   async function newConversation() {
     if (busy) return;
     welcome();
-    $("#status").innerHTML = online ? `<i class="dot"></i>オンライン` : `<i class="dot gray"></i>オフライン`;
-    if (online) {
-      try { sessionId = (await api("POST", "/api/sessions")).id; } catch (e) { console.warn(e); }
+    showStatus();
+    sessionId = null;
+    if (online) await createSession();
+  }
+
+  // 保存しておいた会話を描き直す。期限切れ・削除済みなら false（新しい会話を始める）
+  async function restoreConversation(id) {
+    let data;
+    try { data = await api("GET", `/api/sessions/${encodeURIComponent(id)}/history`); } catch (e) { return false; }
+    sessionId = id;
+    welcome();
+    showStatus();
+    for (const m of data.messages) {
+      if (m.role === "user") {
+        addMsg("user", escapeHtml(m.content), null, m.created_at);
+      } else {
+        const div = addMsg("bot", m.content, null, m.created_at);   // サーバーが生成・保存した返信 HTML
+        if (m.solved && m.feedback == null) addFeedback(div, m.id);
+      }
     }
+    return true;
   }
 
   // ---------- イベント ----------
@@ -249,10 +323,13 @@
       online = false;
     }
     if (online) {
-      await newConversation();                               // ようこそメッセージも店名つきで描画し直す
+      // ようこそメッセージも店名つきで描画し直す。自動デモは毎回新しい会話で始める
+      const saved = DEMO ? null : savedSid();
+      if (!(saved && await restoreConversation(saved))) await newConversation();
     } else {
       $("#status").innerHTML = `<i class="dot gray"></i>オフラインモード`;
     }
-    if (new URLSearchParams(location.search).get("demo") === "1") runDemo();
+    if (EMBED && canHover) input.focus();
+    if (DEMO) runDemo();
   })();
 })();

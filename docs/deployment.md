@@ -96,6 +96,9 @@ sudo systemctl restart ai-support
 - Anthropic Console で**月間の利用上限（Spend limit）**を設定
 - 管理画面を社内からのみ使う場合は、`deploy/nginx-ai-support.conf` の IP 制限のコメントを外して `setup.sh` を再実行
 
+### 9. EC サイトにチャットウィジェットを置く（任意）
+`/etc/ai-support.env` の `EMBED_ALLOWED_ORIGINS` に EC サイトのオリジンを設定して `sudo systemctl restart ai-support` を実行し、EC サイトの共通フッターに `<script src="https://<ドメイン>/js/widget.js" async></script>` を追加します。詳細は `widget.md` を参照してください。
+
 ## 運用
 
 | 作業 | 方法 |

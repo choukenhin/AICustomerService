@@ -182,3 +182,46 @@ a.btn:hover { border-color: var(--primary); }
 @media (max-width: 860px) {
   .msg { max-width: 92%; }
 }
+
+/* ============================================================
+   EC サイトのチャットウィジェット（js/widget.js）の中で表示するとき（/?embed=1 → body.embed）
+   通常のお客様画面（body.front のみ）には影響しない。
+   ============================================================ */
+.chat-avatar, .embed-only { display: none; }
+.linklike { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }
+
+body.embed { padding: 0; }
+body.embed .embed-only { display: revert; }
+body.embed .chat { max-width: none; border: 0; border-radius: 0; }
+body.embed .chat-head { background: var(--primary); color: #fff; border-bottom: 0; padding: 10px 10px 10px 14px; gap: 10px; }
+body.embed .chat-logo { display: none; }
+body.embed .chat-avatar { display: grid; place-items: center; flex: none; width: 45px; height: 45px; border-radius: 50%; background: #fff; }
+body.embed .chat-avatar img { width: 32px; height: 32px; object-fit: contain; }
+body.embed .chat-head .title { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+body.embed .chat-head .sub { color: rgba(255, 255, 255, .9); font-size: 11px; }
+body.embed .chat-head .dot:not(.gray):not(.orange) { background: #4ade80; }
+body.embed .icon-btn {
+  flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px;
+  background: rgba(255, 255, 255, .16); color: #fff; font-size: 15px;
+}
+body.embed .icon-btn:hover { background: rgba(255, 255, 255, .28); }
+body.embed .icon-btn .lbl { display: none; }
+body.embed .messages { padding: 14px 12px; gap: 12px; }
+body.embed .msg { max-width: 92%; }
+body.embed .avatar { width: 28px; height: 28px; font-size: 11px; }
+body.embed .msg.user .avatar { display: none; }   /* 狭い小窓では自分のアイコンを省く */
+body.embed .bubble { padding: 9px 12px; font-size: 13.5px; }
+body.embed .quick button { padding: 6px 12px; font-size: 12.5px; }
+body.embed .composer { padding: 10px 12px; }
+body.embed .composer input { border-radius: 10px; }
+body.embed .composer input::placeholder { font-size: 12px; }   /* 入力文字は 16px のまま（iOS の拡大防止）、ヒントだけ小さく */
+body.embed .composer button { border-radius: 10px; padding: 0 16px; }
+/* 注意書きは 1 行に縮め、「詳細」で全文を表示 */
+body.embed .privacy { display: none; padding: 0 12px 8px; font-size: 10.5px; }
+body.embed.privacy-open .privacy { display: block; }
+body.embed.privacy-open .privacy-short { display: none; }
+.privacy-short { margin: 0; padding: 0 12px 8px; font-size: 10.5px; line-height: 1.5; color: var(--muted); }
+@media (max-width: 600px) {
+  body.embed .composer input { font-size: 16px; }   /* iOS でフォーカス時に拡大されないように */
+  body.embed .msg { max-width: 96%; }
+}

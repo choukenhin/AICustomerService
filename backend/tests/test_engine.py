@@ -183,7 +183,60 @@ def test_complaint_forced_to_human(eng, text):
     assert len(r["tickets"]) == 1          # チケットは 1 件だけ（二重作成しない）
     assert r["category"] == "返品・不良"
 
+# v8：返品・返金の「規定の確認」は公式 FAQ の原文で答える（有人対応へ回さない・AI も使わない）
+@pytest.mark.parametrize("text,lang", [
+    ("返品できますか？", "ja"),
+    ("返品の条件を教えてください", "ja"),
+    ("開封済みでも返品できますか", "ja"),
+    ("可以退货吗？", "zh"),
+])
+def test_return_policy_question_answered_by_faq(eng, text, lang):
+    r = eng.handle(text)
+    assert r["handover"] is False
+    assert r["tickets"] == []
+    assert r["need_llm"] is False                 # 返品の話題は AI に渡さない（FAQ 原文のみ）
+    assert r["intent"]["type"] == "faq"
+    assert "開封済み商品の返品・交換は原則としてお受けできません" in r["text"]
+    assert ("お問い合わせフォーム" if lang == "ja" else "咨询表单") in r["text"]
+    assert r["category"] == "返品・不良"           # 分類は従来どおり（集計は変えない）
+    assert r["handling"] == "自動回答"
+    assert any("規定の確認" in s["detail"] for s in r["trace"])
+
+
 @pytest.mark.parametrize("text", [
+    "届いた商品が破損していたら返品できますか？",   # 実際の出来事
+    "注文100003は返品できますか？",               # 注文番号 → 個別の相談
+    "返品をお願いできますか？",                   # 申し出
+    "クレームの返品はできますか？",               # クレーム語を含む
+    "壊れた場合は返品できますか？",               # 対象外の語（壊れ）
+    "返品できますか？ふざけるな",                 # ネガティブ・怒り
+    "退货吗我想退",                              # 中国語の申し出
+])
+def test_return_request_still_forced_to_human(eng, text):
+    r = eng.handle(text)
+    assert r["handover"] is True
+    assert r["need_llm"] is False
+    assert len(r["tickets"]) == 1
+
+
+def test_policy_question_without_matching_faq_goes_to_human(eng):
+    # 返金の規定は公式 FAQ に無い → 推測で答えず、従来どおり有人対応
+    r = eng.handle("返金の規定を教えてください")
+    assert r["handover"] is True
+    assert [t["reason"] for t in r["tickets"]] == ["返金申請"]
+
+
+def test_policy_question_during_order_flow(eng):
+    # 注文番号の入力待ちでも、規定の確認には FAQ で答え、流れは終える
+    r = eng.handle("注文照会")
+    r = eng.handle("返品できますか？", r["pending"])
+    assert r["handover"] is False
+    assert r["pending"] is None
+    assert r["intent"]["type"] == "faq"
+
+
+@pytest.mark.parametrize("text", [
+    "ラテックスアレルギーでも使える手袋はありますか？",   # 健康の語は規定の確認でも常に有人対応（安全のため）
     "手袋で肌荒れしました",
     "つけたら皮膚がかゆくなった",
     "アレルギーが心配です",
@@ -526,3 +579,53 @@ def test_non_order_numbers_not_hijacked(eng):
     assert engine.number_attempt("郵便番号は1234567です") is None
     assert engine.number_attempt("500") is None
     assert eng.handle("送料はいくらですか")["intent"]["id"] != "order_query"
+
+
+# ---------- bug-list.md B1：英語の hi が単語の一部で挨拶と判定されていた ----------
+
+@pytest.mark.parametrize("text", ["white の手袋はありますか", "shipping は何日？", "PVC手袋 thin タイプはありますか",
+                                  "nitrile と chiyoda の違い"])
+def test_b1_hi_inside_word_is_not_greeting(eng, text):
+    assert eng.handle(text)["intent"]["name"] != "挨拶"
+
+
+@pytest.mark.parametrize("text", ["hi", "Hi!", "hello", "hi、送料を教えて", "こんにちは"])
+def test_b1_real_greeting_still_detected(eng, text):
+    assert eng._classify(text)["id"] == "greeting"
+
+
+def test_b1_keyword_in():
+    assert engine.keyword_in("hi", "hi there") and engine.keyword_in("hi", "はい hi")
+    assert not engine.keyword_in("hi", "white") and not engine.keyword_in("hi", "hi5")
+    assert engine.keyword_in("注文番号", "注文番号は")          # 日本語は従来どおり部分一致
+
+
+# ---------- B2：文中のメールアドレスで本人確認できなかった ----------
+
+@pytest.mark.parametrize("text", ["メールは tanaka@example.com です", "tanaka@example.comです",
+                                  "ＴＡＮＡＫＡ＠ｅｘａｍｐｌｅ．ｃｏｍ", "  Tanaka@Example.com  "])
+def test_b2_email_inside_sentence_verifies(eng, text):
+    p = eng.handle("注文状況を確認したい")["pending"]
+    p = eng.handle("100001", p)["pending"]
+    r = eng.handle(text, p)
+    assert r["solved"] and "100001" in r["text"]
+
+
+def test_b2_wrong_email_in_sentence_still_fails(eng):
+    p = eng.handle("注文状況を確認したい")["pending"]
+    p = eng.handle("100001", p)["pending"]
+    r = eng.handle("メールは other@example.com です", p)
+    assert not r["solved"] and r["pending"]["slots"]["emailTries"] == 1
+
+
+def test_b2_extract_email():
+    assert engine.extract_email("宛先：a.b+c@mail.example.co.jp。よろしく") == "a.b+c@mail.example.co.jp"
+    assert engine.extract_email("@だけ") is None
+
+
+# ---------- B11：チケットの受付番号が重なりえた ----------
+
+def test_b11_ticket_ids_unique():
+    ids = {engine.new_ticket_id() for _ in range(20000)}
+    assert len(ids) == 20000
+    assert all(i.startswith("T") for i in ids)

@@ -145,3 +145,37 @@ def test_agent_stream_reports_refusal():
     info = {}
     assert list(agent.Agent(c, "sys", None).stream_reply([{"role": "user", "content": "x"}], info)) == []
     assert info["refusal"] is True
+
+
+# ---------- bug-list.md B3 / B4：リンクの範囲・Markdown のリンク ----------
+
+def test_b3_url_stops_at_japanese():
+    out = agent.render_llm_text("詳しくは https://iimono.co.jp/contactからお問い合わせください。")
+    assert 'href="https://iimono.co.jp/contact"' in out
+    assert "</a>からお問い合わせください。" in out
+
+
+def test_b3_trailing_punctuation_and_brackets_not_in_url():
+    out = agent.render_llm_text("see https://x.jp/a. （https://iimono.co.jp/contact） (https://e.com/p)")
+    assert 'href="https://x.jp/a"' in out and "</a>." in out
+    assert 'href="https://iimono.co.jp/contact"' in out
+    assert 'href="https://e.com/p"' in out
+
+
+def test_b3_query_string_kept():
+    out = agent.render_llm_text("https://iimono.co.jp/a?x=1&y=2 です")
+    assert 'href="https://iimono.co.jp/a?x=1&amp;y=2"' in out
+
+
+def test_b4_markdown_link():
+    out = agent.render_llm_text("[お問い合わせフォーム](https://iimono.co.jp/contact)をご利用ください")
+    assert out == ('<a href="https://iimono.co.jp/contact" target="_blank" rel="noopener">お問い合わせフォーム</a>'
+                   "をご利用ください")
+
+
+def test_b4_markdown_link_is_safe():
+    assert "<a" not in agent.render_llm_text("[x](javascript:alert(1))")         # http/https 以外はリンクにしない
+    out = agent.render_llm_text('[<img src=x onerror=1>"](https://e.com)')
+    assert "<img" not in out and 'href="https://e.com"' in out
+    out = agent.render_llm_text('https://e.com/"onmouseover="alert(1)')
+    assert 'onmouseover="' not in out
