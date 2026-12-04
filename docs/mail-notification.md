@@ -65,22 +65,65 @@ AI チャットで有人対応（返品・クレーム・健康相談・返金�
 
 ### 本番サーバー（阿里雲）
 
-1. 設定ファイルを開く
+コードは `/opt/ai-support`、設定は `/etc/ai-support.env` にあります（[deployment.md](deployment.md)）。コマンドはすべてサーバー（Ubuntu）で実行します。
+
+1. **メール通知の入ったコードにする**（v13 より前のコードで動いている場合のみ）
+   - Git を使っている場合：手元の PC で変更を push してから、サーバーで次を実行する（データと `/etc/ai-support.env` は保持されます）
+
+     ```bash
+     cd /opt/ai-support
+     git pull
+     sudo bash deploy/setup.sh support.example.com you@example.com
+     ```
+
+   - `git pull` はサーバーで今チェックアウトしているブランチを取得します。手元で別のブランチに commit した場合は、そのブランチを main にマージして push するか、サーバー側でそのブランチに切り替えてください
+   - WinSCP などでアップロードしている場合は、フォルダを上書きする（`backend/.env`・`backend/data/`・`.venv` はアップロードしない）
+
+2. **SMTP サーバーにつながるか確認する**
+
+   ```bash
+   timeout 5 bash -c '</dev/tcp/smtp.gmail.com/587' && echo OK || echo NG
+   ```
+
+   - `OK` なら次へ。阿里雲は 25 番が使えないため、587（または 465）を使います
+   - `NG` の場合は、阿里雲のコンソールでセキュリティグループの「アウトバウンド」ルールが 587 番を拒否していないか確認する（既定ではすべて許可）
+
+3. **設定ファイルに書く**
 
    ```bash
    sudo nano /etc/ai-support.env
    ```
 
-2. 上と同じ行を追加する（`PUBLIC_BASE_URL` は本番の URL）。保存は Ctrl+O → Enter → Ctrl+X
-3. 再起動する
+   末尾に次を追加し、Ctrl+O → Enter → Ctrl+X で保存する
 
-   ```bash
-   sudo systemctl restart ai-support
+   ```
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=587
+   SMTP_USER=notify@会社のドメイン
+   SMTP_PASSWORD=abcdefghijklmnop
+   NOTIFY_EMAIL_TO=admin@会社のドメイン
+   PUBLIC_BASE_URL=https://support.example.com
    ```
 
-4. 起動を確認する：`sudo journalctl -u ai-support -n 30`
+   - `SMTP_USER`・`SMTP_PASSWORD` は ① のアカウントとアプリ パスワード（空白なし）。ローカルの `backend\.env` で動作確認済みなら、同じ値をコピーして構いません
+   - `PUBLIC_BASE_URL` は本番の https の URL（`localhost` にしない。メールのリンクが開けなくなります）
+   - 同じ項目が既にあれば、追加せずにその行を書き換える
 
-587 番の外向き通信は阿里雲のセキュリティグループで通常許可されているため、変更は不要です。
+4. **権限を確認して再起動する**
+
+   ```bash
+   sudo chmod 600 /etc/ai-support.env
+   sudo systemctl restart ai-support
+   sudo systemctl status ai-support --no-pager
+   sudo journalctl -u ai-support -n 30
+   ```
+
+   - `active (running)` になり、ログにエラーが無いことを確認する
+   - `/etc/ai-support.env` は起動時にしか読まれません。変更したら必ず再起動してください
+
+5. 下の「③ 管理画面でテストする」を `https://<本番のドメイン>/admin` で行う
+
+送信の失敗はアプリのログにも出ます：`sudo journalctl -u ai-support | grep 通知`
 
 ## ③ 管理画面でテストする
 

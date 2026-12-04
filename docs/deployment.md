@@ -97,7 +97,7 @@ sudo systemctl restart ai-support
 - 管理画面を社内からのみ使う場合は、`deploy/nginx-ai-support.conf` の IP 制限のコメントを外して `setup.sh` を再実行
 
 ### 9. 有人対応のメール通知を設定する（任意）
-`/etc/ai-support.env` に `SMTP_HOST` などを設定して再起動し、管理画面の「メール通知」タブでテストメールを送ってから通知先を保存します。手順は [mail-notification.md](mail-notification.md) を参照してください。阿里雲は 25 番ポートが使えないため、587 か 465 を使います。
+`/etc/ai-support.env` に `SMTP_HOST` などを設定して再起動し、管理画面の「メール通知」タブでテストメールを送ってから通知先を保存します。手順は [mail-notification.md](mail-notification.md) の「本番サーバー（阿里雲）」を参照してください。阿里雲は 25 番ポートが使えないため、587 か 465 を使います。
 
 ### 10. EC サイトにチャットウィジェットを置く（任意）
 `/etc/ai-support.env` の `EMBED_ALLOWED_ORIGINS` に EC サイトのオリジンを設定して `sudo systemctl restart ai-support` を実行し、EC サイトの共通フッターに `<script src="https://<ドメイン>/js/widget.js" async></script>` を追加します。詳細は `widget.md` を参照してください。
