@@ -9,7 +9,7 @@
 //
 // 仕組み：ボタンを押すと、チャット画面（/?embed=1）を iframe で開く。会話の処理・表示はすべて iframe の中
 // （チャットのドメイン）で行うため、EC サイトの CSS・スクリプトとは干渉せず、EC サイトから会話内容も読めない。
-// iframe との連絡は postMessage（閉じる・新着の通知、開いたことの通知）だけ。
+// iframe との連絡は postMessage（閉じる・新着の通知、開いたことの通知、v15：担当者に問い合わせ中かどうか）だけ。
 // スタイルは要素の style プロパティで設定する（EC サイトの CSP が <style> やインライン style 属性を禁じていても動く）。
 // 埋め込みを許すサイトは、チャット側の環境変数 EMBED_ALLOWED_ORIGINS で指定する。
 // ============================================================
@@ -34,6 +34,11 @@
   const store = {
     get(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } },
     set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch (e) {} },
+  };
+  // v15：担当者に問い合わせ中か（期限のミリ秒）。タブを閉じても残す（EC サイト側の localStorage。会話の内容は置かない）
+  const waiting = {
+    get() { try { return Number(localStorage.getItem("ais-waiting")) > Date.now(); } catch (e) { return false; } },
+    set(until) { try { until ? localStorage.setItem("ais-waiting", String(until)) : localStorage.removeItem("ais-waiting"); } catch (e) {} },
   };
   const css = (el, styles) => { Object.assign(el.style, styles); return el; };
   const el = (tag, styles, attrs) => {
@@ -185,6 +190,8 @@
     const type = e.data && e.data.type;
     if (type === "ais:close") setOpen(false);
     else if (type === "ais:bot" && !open) { unread++; renderBadge(); }
+    else if (type === "ais:waiting") waiting.set(Number(e.data.until) || 0);   // v15
+    else if (type === "ais:done") waiting.set(0);
   });
   document.addEventListener("keydown", e => { if (e.key === "Escape" && open) setOpen(false); });
   // bug B12：iOS 13 以前の Safari は MediaQueryList.addEventListener が無い（あると例外でウィジェット全体が止まる）
@@ -204,6 +211,9 @@
     }
     layout();
     if (store.get("ais-open")) setOpen(true);     // 別のページで開いていた → 開いたまま
+    // v15：担当者に問い合わせ中なら、閉じたままチャット画面を読み込んでおく。担当者の回答が届いていれば
+    // チャット画面が ais:bot を送り、ボタンに未読の数を出す
+    else if (waiting.get()) ensurePanel();
   }
   if (document.body) mount();
   else document.addEventListener("DOMContentLoaded", mount);

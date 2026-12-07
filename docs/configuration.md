@@ -23,6 +23,9 @@
 | `SEED_DEMO_ORDERS` | 開発 `1` / 本番 `0` | `1` のとき、注文が 1 件も無い DB にデモ用の注文（100001〜100004）を起動時に 1 回だけ投入する |
 | `EMBED_ALLOWED_ORIGINS` | （なし） | お客様画面をチャットウィジェット（`js/widget.js`）として埋め込んでよい EC サイトのオリジン。空白・カンマ区切り（例：`https://iimono.co.jp https://www.iimono.co.jp`）。未設定なら自サイト内だけ。詳細は `widget.md` |
 | `SESSION_RESUME_MINUTES` | `30` | 再読み込み・ページ移動後に会話を復元できる時間（最後のやり取りからの分数）。`0` で復元しない |
+| `INQUIRY_RESUME_DAYS` | `14` | お問い合わせフォームを送信した会話を復元できる日数（v15。最後のやり取り・担当者の回答から）。お知らせメールのリンクの有効期限、完了したチケットのメールアドレスを消すまでの日数も同じ |
+| `INQUIRY_POLL_SEC` | `30` | お客様画面が担当者の回答を確認する基準の間隔（秒、最小 5）。担当者の回答が届いてから 10 分間は 10 秒（基準が 10 秒未満なら基準）、最後の動き（送信・回答）から 10 分以上は 2 倍・60 分以上は 4 倍（上限 300 秒、基準が 300 秒を超えるなら基準）。細かい値は `js/app.js` の `FAST_SEC` / `FAST_MS` / `MAX_SEC` |
+| `MAX_INQUIRIES_PER_SESSION` | `3` | 1 つの会話から送信できるお問い合わせの件数 |
 | `LLM_DAILY_LIMIT` | `2000` | AI 回答の 1 日あたり上限（全体）。`0` で無制限 |
 | `CHAT_RATE_PER_MIN` | `10` | AI 呼び出しの IP ごと 1 分あたり上限 |
 | `TURN_RATE_PER_MIN` | `40` | 1 ターン全体（ルール回答含む）の IP ごと 1 分あたり上限 |
@@ -38,9 +41,9 @@
 | `SMTP_PASSWORD` | （なし） | SMTP のパスワード。Google Workspace ではアプリ パスワード（16 文字）。画面には表示しない |
 | `NOTIFY_EMAIL_FROM` | `SMTP_USER` | 通知メールの送信元アドレス |
 | `NOTIFY_EMAIL_TO` | （なし） | 通知先の初期値（カンマ・空白区切り）。管理画面の「メール通知」タブで保存すると画面の値が優先 |
-| `PUBLIC_BASE_URL` | （なし） | 通知メールに入れる管理画面のリンクの URL（例：`https://support.example.com`）。未設定ならリンクなし（受付番号のみ） |
-| `NOTIFY_INTERVAL_MINUTES` | `30` | 同じ会話から続けて有人対応になっても、この分数のあいだは 1 通だけ送る |
-| `NOTIFY_DAILY_LIMIT` | `100` | 有人対応の通知の 1 日あたり上限。`0` で無制限 |
+| `PUBLIC_BASE_URL` | （なし） | 通知メールに入れるリンクの URL（例：`https://support.example.com`）。未設定なら管理者への通知はリンクなし（受付番号のみ）、お客様への回答のお知らせ（v15）は送らない |
+| `NOTIFY_INTERVAL_MINUTES` | `30` | 同じ会話からの管理者への通知、同じチケットへのお客様へのお知らせ（v15）は、この分数のあいだ 1 通だけ送る |
+| `NOTIFY_DAILY_LIMIT` | `100` | 管理者への通知（お問い合わせの受付）の 1 日あたり上限。`0` で無制限 |
 | `OSS_BUCKET` | （なし） | `deploy/backup.sh` が使用。設定するとバックアップを OSS にもアップロード（例：`oss://bucket/ai-support-backup`） |
 
 ## AI モデルの設定

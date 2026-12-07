@@ -8,6 +8,7 @@ AI キー無しでルールエンジン経路を検証する。独立した一�
 """
 
 import json
+import re
 import os
 import pathlib
 import sys
@@ -46,6 +47,13 @@ def _new_session(client) -> str:
 
 def _turn(client, sid, text):
     return client.post(f"/api/sessions/{sid}/turn", json={"text": text}).json()
+
+
+def _submit(client, sid, res, body="担当者に相談したいです", email="", consent=None):
+    """v15：turn の応答に出たお問い合わせフォームを送信する。"""
+    data = {"message_id": res["message_id"], "body": body, "email": email}
+    data["consent"] = bool(email) if consent is None else consent
+    return client.post(f"/api/sessions/{sid}/inquiry", json=data)
 
 
 # ---------- セキュリティ（#1） ----------
@@ -114,6 +122,35 @@ def test_order_verification_flow(client):
     assert "PVC手袋" in r["reply"]                   # 一致 → 開示
 
 
+def test_v14_unknown_order_told_and_limit_kept_per_session(client):
+    sid = _new_session(client)
+    r = _turn(client, sid, "注文照会 999999")
+    assert "見つかりませんでした" in r["reply"]       # 存在しない番号はその場で伝える
+    for no in ("999998", "999997"):
+        r = _turn(client, sid, no)
+    assert "お問い合わせフォーム" in r["reply"]       # 3 回目で打ち切り
+    with main.db() as conn:
+        row = conn.execute("SELECT order_fails, pending FROM sessions WHERE id = ?", (sid,)).fetchone()
+    assert json.loads(row["order_fails"]) == {"orderNo": 3} and row["pending"] is None
+    # 注文照会をやり直しても回数は戻らない（存在する注文でも照会させない）
+    r = _turn(client, sid, "注文照会 100001")
+    assert "本人確認ができませんでした" in r["reply"]
+    # 別の会話は影響を受けない
+    sid2 = _new_session(client)
+    assert "メールアドレス" in _turn(client, sid2, "注文照会 100001")["reply"]
+
+
+def test_v14_email_fails_counted_across_queries(client):
+    sid = _new_session(client)
+    _turn(client, sid, "注文照会 100001")
+    for _ in range(3):
+        r = _turn(client, sid, "wrong@example.com")
+    assert "本人確認ができませんでした" in r["reply"]
+    _turn(client, sid, "注文照会 100001")
+    r = _turn(client, sid, "tanaka@example.com")
+    assert "PVC手袋" not in r["reply"]
+
+
 # ---------- 評価（#7） ----------
 
 def test_feedback_updates_satisfaction(client):
@@ -144,10 +181,12 @@ def test_complaint_escalates_and_creates_ticket(client):
     r = _turn(client, sid, "届いた商品が不良品でした")
     assert r["handover"] is True
     assert "担当者" in r["reply"]
-    # 管理 API でチケットが 1 件できていることを確認
+    assert r["form"] == {"status": "open", "lang": "ja"}
     client.post("/api/admin/login", json={"username": "admin", "password": "test-admin-pass"})
+    assert client.get("/api/admin/tickets").json()["items"] == []      # v15：フォームを送信するまでチケットは無い
+    assert _submit(client, sid, r).status_code == 200
     tickets = client.get("/api/admin/tickets").json()["items"]
-    assert any(t["reason"] == "返品・クレーム" for t in tickets)
+    assert [t["reason"] for t in tickets] == ["返品・クレーム"]
 
 
 # ---------- LLM 経路（v2 #9：キー・通信なしで分岐を検証） ----------
@@ -381,6 +420,9 @@ def test_sessions_filter_by_category(client):
 
     # 検索語との併用
     assert client.get("/api/admin/sessions?category=書類&q=送料").json()["items"] == []
+    # % _ はワイルドカードではなく文字として検索する
+    assert client.get("/api/admin/sessions", params={"q": "%"}).json()["items"] == []
+    assert client.get("/api/admin/sessions", params={"q": "_"}).json()["items"] == []
     # 不明な分類は 400
     assert client.get("/api/admin/sessions?category=xxx").status_code == 400
 
@@ -623,6 +665,7 @@ def test_refund_creates_handover_ticket(client):
     sid = _new_session(client)
     r = _turn(client, sid, "注文100003を返金してほしい")
     assert r["handover"] is True and "担当者" in r["reply"]
+    assert _submit(client, sid, r, body="100003 の返金をお願いします").status_code == 200
     _login(client)
     t = [t for t in client.get("/api/admin/tickets").json()["items"] if t["session_id"] == sid]
     assert [x["reason"] for x in t] == ["返金申請"]
@@ -775,7 +818,7 @@ def test_widget_demo_page_in_development(client):
 
 def test_session_messages_restores_conversation(client):
     sid = _new_session(client)
-    assert client.get(f"/api/sessions/{sid}/history").json() == {"messages": []}
+    assert client.get(f"/api/sessions/{sid}/history").json()["messages"] == []
     res = _turn(client, sid, "送料はいくらですか？<b>x</b>")
     msgs = client.get(f"/api/sessions/{sid}/history").json()["messages"]
     assert [m["role"] for m in msgs] == ["user", "bot"]
@@ -1237,11 +1280,11 @@ def test_b10_stream_disconnect_before_ai_text_keeps_rule(client, monkeypatch):
 # ---------- B11：受付番号が重なってもチケットを捨てない ----------
 
 def test_b11_duplicate_ticket_id_is_renumbered(client, monkeypatch):
-    monkeypatch.setattr(main.engine.Engine, "_make_ticket",
-                        staticmethod(lambda reason, text: {"id": "TFIXED", "reason": reason, "detail": text}))
+    ids = iter(["TFIXED", "TFIXED", "TOTHER"])
+    monkeypatch.setattr(main.engine, "new_ticket_id", lambda: next(ids))
     s1, s2 = _new_session(client), _new_session(client)
-    _turn(client, s1, "担当者と話したい")
-    _turn(client, s2, "担当者と話したい")
+    assert _submit(client, s1, _turn(client, s1, "担当者と話したい")).status_code == 200
+    assert _submit(client, s2, _turn(client, s2, "担当者と話したい")).status_code == 200
     _login(client)
     items = client.get("/api/admin/tickets").json()["items"]
     assert len(items) == 2 and len({t["id"] for t in items}) == 2
@@ -1410,11 +1453,18 @@ def _notifications():
         return [dict(r) for r in conn.execute("SELECT * FROM notifications ORDER BY id")]
 
 
+def _inquire(client, text="担当者と話したい", sid=None, **kw):
+    """v15：フォームを出す質問をして、そのフォームを送信する。(sid, 送信の応答) を返す。"""
+    sid = sid or _new_session(client)
+    r = _turn(client, sid, text)
+    assert r["form"], text
+    return sid, _submit(client, sid, r, **kw)
+
+
 def test_v13_no_smtp_keeps_original_behavior(client):
-    # SMTP 未設定（既定）：これまでどおり。チケットは作られ、通知は積まれない
-    sid = _new_session(client)
-    r = _turn(client, sid, "届いた商品が不良品でした")
-    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]
+    # SMTP 未設定（既定）：チケットは作られ、通知は積まれない
+    sid, r = _inquire(client, "届いた商品が不良品でした")
+    assert r.status_code == 200
     _login(client)
     assert client.get("/api/admin/tickets").json()["items"]
     assert _notifications() == []
@@ -1423,8 +1473,10 @@ def test_v13_no_smtp_keeps_original_behavior(client):
 def test_v13_handover_mail_queued_and_sent(client, mail):
     sid = _new_session(client)
     r = _turn(client, sid, "届いた商品が不良品でした my mail is tanaka@example.com")
-    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]     # お客様への対応は変わらない
-    assert len(_notifications()) == 1 and mail == []                        # 回答時は積むだけ
+    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]
+    assert _notifications() == []                                            # v15：有人対応になっただけでは送らない
+    assert _submit(client, sid, r, body="不良品の交換をお願いします", email="tanaka@example.com").status_code == 200
+    assert len(_notifications()) == 1 and mail == []                        # 送信時は積むだけ
     assert _send_due() == 1
     to, subject, body = mail[0]
     assert to == ["boss@example.com"] and "返品・クレーム" in subject
@@ -1436,33 +1488,35 @@ def test_v13_handover_mail_queued_and_sent(client, mail):
 
 def test_v13_no_mail_for_normal_answer(client, mail):
     _turn(client, _new_session(client), "送料はいくらですか")
+    _turn(client, _new_session(client), "担当者と話したい")                 # フォームを送信していない
     assert _notifications() == []
 
 
 def test_v13_stream_handover_also_notifies(client, mail):
     sid = _new_session(client)
-    assert _stream(client, sid, "担当者と話したい")["handover"] is True
+    ev = _stream(client, sid, "担当者と話したい")
+    assert ev["handover"] is True and ev["form"]
+    assert _submit(client, sid, ev).status_code == 200
     assert [n["kind"] for n in _notifications()] == ["handover"]
 
 
 def test_v13_throttle_same_session_and_daily_limit(client, mail, monkeypatch):
-    sid = _new_session(client)
-    _turn(client, sid, "担当者と話したい")
-    _turn(client, sid, "届いた商品が不良品でした")
+    sid, _ = _inquire(client, "担当者と話したい")
+    _inquire(client, "届いた商品が不良品でした", sid=sid)
     assert len(_notifications()) == 1                    # 同じ会話は 30 分に 1 通
     monkeypatch.setattr(notify, "NOTIFY_DAILY_LIMIT", 2)
-    _turn(client, _new_session(client), "担当者と話したい")
-    _turn(client, _new_session(client), "担当者と話したい")
+    _inquire(client)
+    _inquire(client)
     assert len(_notifications()) == 2                    # 1 日の上限
 
 
 def test_v13_disabled_or_no_recipients(client, mail):
     _login(client)
     assert client.put("/api/admin/notify", json={"enabled": False, "recipients": ["boss@example.com"]}).status_code == 200
-    _turn(client, _new_session(client), "担当者と話したい")
+    _inquire(client)
     assert [n["kind"] for n in _notifications()] == []
     client.put("/api/admin/notify", json={"enabled": True, "recipients": []})
-    _turn(client, _new_session(client), "担当者と話したい")
+    _inquire(client)
     assert [n["kind"] for n in _notifications() if n["kind"] == "handover"] == []
 
 
@@ -1471,8 +1525,8 @@ def test_v13_send_failure_retries_then_fails_without_breaking_turn(client, mail,
     def _boom(to, subject, body):
         raise smtplib.SMTPAuthenticationError(535, b"bad")
     monkeypatch.setattr(notify, "send_mail", _boom)
-    r = _turn(client, _new_session(client), "担当者と話したい")
-    assert r["handover"] is True
+    _, r = _inquire(client)
+    assert r.status_code == 200
     now = main.time.time()
     for i in range(notify.MAX_ATTEMPTS):
         notify.process_due(main.db, now=now + 1 + i * 1000)
@@ -1484,8 +1538,8 @@ def test_v13_queue_error_does_not_break_turn(client, mail, monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("boom")
     monkeypatch.setattr(notify, "queue_handover", _boom)
-    r = _turn(client, _new_session(client), "担当者と話したい")
-    assert r["handover"] is True and "お問い合わせフォーム" in r["reply"]
+    _, r = _inquire(client)
+    assert r.status_code == 200 and "受け付けました" in r.json()["reply"]
 
 
 def test_v13_admin_notify_settings(client, mail):
@@ -1548,3 +1602,399 @@ def test_v13_admin_session_link_survives_login(client):
     _login(client)
     r = client.get("/admin/login?session=20261204-1-abc", follow_redirects=False)
     assert r.headers["location"] == "/admin?session=20261204-1-abc"
+
+
+# ---------- v15：チャット内のお問い合わせフォーム・担当者の回答（docs/improvements-v15.md） ----------
+
+def _tickets(client):
+    _login(client)
+    return client.get("/api/admin/tickets").json()["items"]
+
+
+def test_v15_unknown_question_form_creates_ticket_on_submit(client):
+    sid = _new_session(client)
+    r = _turn(client, sid, "今日の天気はどうですか")
+    assert r["form"] == {"status": "open", "lang": "ja"} and r["solved"] is False
+    assert "<a " not in r["reply"] and "iimono.co.jp/contact" not in r["reply"]     # 外部フォームは案内しない
+    s = _submit(client, sid, r, body="雨の日も配達されますか？")
+    assert s.status_code == 200
+    ack = s.json()
+    assert "受け付けました" in ack["reply"] and ack["inquiry_active"] is True and ack["poll_sec"] == main.INQUIRY_POLL_SEC
+    t = _tickets(client)
+    assert len(t) == 1 and t[0]["reason"] == "AI 回答不可" and t[0]["status"] == "未対応"
+    assert t[0]["body"] == "雨の日も配達されますか？" and t[0]["detail"] == "今日の天気はどうですか"
+    assert t[0]["has_email"] == 0 and "email" not in t[0]          # 管理画面にアドレスは出さない
+    msgs = client.get(f"/api/sessions/{sid}/history").json()["messages"]
+    assert msgs[1]["form"] == {"status": "sent", "lang": "ja"}      # 再読み込みしても「送信済み」
+    assert msgs[-1]["role"] == "bot" and "受け付けました" in msgs[-1]["content"]
+    with main.db() as conn:
+        status = conn.execute("SELECT status FROM sessions WHERE id = ?", (sid,)).fetchone()[0]
+    assert status == main.SESSION_HANDOVER
+
+
+def test_v15_chinese_form_and_ack(client):
+    sid = _new_session(client)
+    r = _turn(client, sid, "我要退款")
+    assert r["form"] == {"status": "open", "lang": "zh"} and "下方的咨询表单" in r["reply"]
+    assert "已收到" in _submit(client, sid, r, body="订单100003退款").json()["reply"]
+    assert _tickets(client)[0]["lang"] == "zh"
+
+
+def test_v15_inquiry_validation(client):
+    sid = _new_session(client)
+    r = _turn(client, sid, "担当者と話したい")
+    assert _submit(client, sid, r, body="   ").status_code == 400
+    assert _submit(client, sid, r, email="not-an-address").status_code == 400
+    assert _submit(client, sid, r, email="a@example.com\nBcc: x@example.com").status_code == 400
+    assert _submit(client, sid, r, email="a@example.com", consent=False).status_code == 400   # 同意が必要
+    assert _submit(client, sid, r, body="x" * (main.INQUIRY_BODY_MAX + 1)).status_code == 422
+    assert _tickets(client) == []
+    main.limiter = main.RateLimiter()                                # 失敗した送信もレート制限に数える
+    assert _submit(client, sid, r).status_code == 200
+    assert _submit(client, sid, r).status_code == 409                # 同じフォームは 1 回だけ
+
+
+def test_v15_inquiry_only_for_shown_forms(client):
+    sid = _new_session(client)
+    normal = _turn(client, sid, "送料はいくらですか？")
+    assert normal["form"] is None
+    assert _submit(client, sid, normal).status_code == 404           # フォームを出していない回答
+    r = _turn(client, sid, "担当者と話したい")
+    assert _submit(client, sid, {"message_id": r["message_id"] - 1}).status_code == 404   # お客様のメッセージ
+    other = _new_session(client)
+    assert _submit(client, other, r).status_code == 404              # 別の会話のフォーム
+    assert client.post("/api/sessions/nope/inquiry", json={"message_id": 1, "body": "x"}).status_code == 404
+
+
+def test_v15_inquiry_limit_per_session(client, monkeypatch):
+    monkeypatch.setattr(main, "MAX_INQUIRIES_PER_SESSION", 2)
+    sid = _new_session(client)
+    for _ in range(2):
+        assert _submit(client, sid, _turn(client, sid, "担当者と話したい")).status_code == 200
+    assert _submit(client, sid, _turn(client, sid, "担当者と話したい")).status_code == 429
+
+
+def test_v15_inquiry_rate_limited(client):
+    codes = []
+    for _ in range(6):
+        sid = _new_session(client)
+        codes.append(_submit(client, sid, _turn(client, sid, "担当者と話したい")).status_code)
+    assert codes[:5] == [200] * 5 and codes[5] == 429
+
+
+def _age_session(sid, seconds):
+    with main.db() as conn:
+        conn.execute("UPDATE sessions SET updated_at = updated_at - ? WHERE id = ?", (seconds, sid))
+
+
+def test_v15_history_kept_for_inquiry_sessions(client):
+    plain = _new_session(client)
+    _turn(client, plain, "送料はいくらですか？")
+    sid, _ = _inquire(client)
+    for s in (plain, sid):
+        _age_session(s, 2 * 3600)
+    assert client.get(f"/api/sessions/{plain}/history").status_code == 404      # 通常は 30 分
+    h = client.get(f"/api/sessions/{sid}/history").json()
+    assert h["inquiry_active"] is True and h["resume_days"] == main.INQUIRY_RESUME_DAYS
+    _age_session(sid, main.INQUIRY_RESUME_DAYS * 86400)
+    assert client.get(f"/api/sessions/{sid}/history").status_code == 404        # 14 日を過ぎたら復元しない
+
+
+def test_v15_agent_reply_shown_in_chat(client):
+    sid, _ = _inquire(client)
+    assert client.get(f"/api/sessions/{sid}/updates").json()["messages"] == []
+    assert client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "x"}).status_code == 401   # 要ログイン
+    _login(client)
+    r = client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "お待たせしました。\n<b>雨天</b>も配達します"})
+    assert r.status_code == 200 and r.json()["mail"] == "no_email"
+    up = client.get(f"/api/sessions/{sid}/updates").json()
+    assert len(up["messages"]) == 1 and up["inquiry_active"] is True
+    m = up["messages"][0]
+    assert m["role"] == "agent" and m["content"] == "お待たせしました。<br>&lt;b&gt;雨天&lt;/b&gt;も配達します"
+    assert client.get(f"/api/sessions/{sid}/updates?after={m['id']}").json()["messages"] == []
+    assert client.get(f"/api/sessions/{sid}/history").json()["messages"][-1]["role"] == "agent"
+    t = client.get("/api/admin/tickets").json()["items"][0]
+    assert t["status"] == "対応中" and t["replies"] == 1 and t["last_reply_at"]   # 完了は手動
+    detail = client.get(f"/api/admin/sessions/{sid}").json()
+    assert detail["messages"][-1]["role"] == "agent" and "email" not in detail["tickets"][0]
+
+
+def test_ticket_replies_not_double_counted(client):
+    """1 つの会話に 2 件のチケット：担当者の回答はその時点で最新のチケットにだけ数える。"""
+    sid, _ = _inquire(client)
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "1 件目への回答"})
+    with main.db() as conn:
+        conn.execute("UPDATE tickets SET created_at = 1000")
+        conn.execute("UPDATE messages SET created_at = 1001 WHERE role = 'agent'")
+        conn.execute("INSERT INTO tickets (id, session_id, reason, detail, status, created_at, updated_at) "
+                     "VALUES ('T-2', ?, '有人対応', '', '未対応', 1002, 1002)", (sid,))
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "2 件目への回答"})       # 2 件目の作成後
+    items = {t["id"]: t["replies"] for t in client.get("/api/admin/tickets").json()["items"]}
+    assert items["T-2"] == 1 and sorted(items.values()) == [1, 1]       # 以前は 1 件目が 2 になっていた
+
+
+def test_v15_agent_reply_requires_inquiry(client):
+    sid = _new_session(client)
+    _turn(client, sid, "担当者と話したい")                       # フォームは出たが送信していない
+    _login(client)
+    assert client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "回答"}).status_code == 400
+    assert client.post("/api/admin/sessions/nope/reply", json={"text": "回答"}).status_code == 404
+    assert client.post(f"/api/admin/sessions/{sid}/reply", json={"text": " "}).status_code == 400
+
+
+def test_v15_agent_reply_in_llm_history(client):
+    sid, _ = _inquire(client)
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "明日発送します"})
+    with main.db() as conn:
+        hist = main._load_history(conn, sid)
+    roles = [m["role"] for m in hist]
+    assert all(a != b for a, b in zip(roles, roles[1:]))                # user / assistant が交互
+    assert "【担当者からの回答】\n明日発送します" in hist[-1]["content"]
+    assert "受け付けました" in hist[-1]["content"]                      # 受付のお知らせとまとめる
+    assert "担当者に相談したいです" not in str(hist)                    # フォームの内容は AI に送らない
+
+
+def test_v15_reply_notice_mail_and_resume_link(client, mail):
+    sid, s = _inquire(client, email="tanaka@example.com")
+    assert s.status_code == 200 and "メールアドレスにお知らせ" in s.json()["reply"]
+    _send_due()
+    mail.clear()                                                    # 管理者への通知（v13）
+    _login(client)
+    r = client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "交換品を発送しました"})
+    assert r.json()["mail"] == "queued"
+    assert _send_due() == 1
+    to, subject, body = mail[0]
+    assert to == ["tanaka@example.com"] and "回答が届きました" in subject
+    assert "交換品" not in body and "担当者に相談" not in body          # 回答・相談の内容は書かない
+    token = re.search(r"/\?resume=([\w-]+)", body).group(1)
+    with main.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM resume_tokens WHERE token_hash = ?", (token,)).fetchone()[0] == 0
+    assert client.post("/api/resume", json={"token": token}).json() == {"id": sid}
+    assert client.post("/api/resume", json={"token": token}).json() == {"id": sid}       # 期限内は何度でも
+    assert client.post("/api/resume", json={"token": "x" * 20}).status_code == 404
+    # 続けて回答しても、お知らせは一定時間に 1 通
+    assert client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "追伸"}).json()["mail"] == "throttled"
+    # 送信履歴ではお客様のアドレスを伏せる
+    recips = [n["recipients"] for n in client.get("/api/admin/notify").json()["recent"] if n["kind"] == "reply_notice"]
+    assert recips == [["ta***@example.com"]]
+    # 「この会話を終了」でリンクは使えなくなる
+    assert client.post(f"/api/sessions/{sid}/end").status_code == 200
+    assert client.post("/api/resume", json={"token": token}).status_code == 404
+
+
+def test_v15_reply_notice_chinese(client, mail):
+    sid = _new_session(client)
+    r = _turn(client, sid, "我要退款")
+    assert _submit(client, sid, r, email="li@example.com").status_code == 200
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "您好"})
+    _send_due()
+    assert any("您的咨询已有回复" in subj for _, subj, _ in mail)
+
+
+def test_v15_reply_notice_needs_smtp_and_base_url(client, mail, monkeypatch):
+    monkeypatch.setattr(notify, "PUBLIC_BASE_URL", "")
+    sid, _ = _inquire(client, email="tanaka@example.com")
+    _login(client)
+    assert client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "回答"}).json()["mail"] == "not_configured"
+
+
+def test_v15_resume_token_expires(client, mail):
+    sid, _ = _inquire(client, email="tanaka@example.com")
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "回答"})
+    _send_due()
+    token = re.search(r"/\?resume=([\w-]+)", mail[-1][2]).group(1)
+    with main.db() as conn:
+        conn.execute("UPDATE resume_tokens SET expires_at = ?", (main.time.time() - 1,))
+    assert client.post("/api/resume", json={"token": token}).status_code == 404
+
+
+def test_v15_purge_clears_email_of_closed_tickets(client):
+    sid, _ = _inquire(client, email="tanaka@example.com")
+    _login(client)
+    tid = client.get("/api/admin/tickets").json()["items"][0]["id"]
+    client.patch(f"/api/admin/tickets/{tid}", json={"status": "完了"})
+    old = main.time.time() - (main.INQUIRY_RESUME_DAYS + 1) * 86400
+    with main.db() as conn:
+        conn.execute("UPDATE tickets SET updated_at = ?", (old,))
+        conn.execute("INSERT INTO resume_tokens VALUES('h', ?, ?, ?)", (sid, old, old))
+    main.purge_old_sessions()
+    with main.db() as conn:
+        assert conn.execute("SELECT email FROM tickets").fetchone()[0] is None
+        assert conn.execute("SELECT COUNT(*) FROM resume_tokens").fetchone()[0] == 0
+
+
+def test_v15_llm_no_answer_shows_form(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_run_llm", lambda h, s: {
+        "text": "申し訳ございません", "raw": "申し訳ございません", "trace": [], "model": "m", "no_answer": True})
+    sid = _new_session(client)
+    r = _turn(client, sid, "送料はいくらですか？")             # FAQ に一致しても、AI が答えられなければフォーム
+    assert r["source"] == "llm" and r["solved"] is False and r["form"] == {"status": "open", "lang": "ja"}
+    assert _submit(client, sid, r).status_code == 200
+    assert _tickets(client)[0]["reason"] == "AI 回答不可"
+
+
+def test_turn_llm_empty_answer(client, monkeypatch):
+    """bug B17：/turn（非ストリーミング）で AI の回答が空・印だけのとき、空の返信を保存しない。"""
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_run_llm", lambda h, s: {
+        "text": "", "raw": "", "trace": [], "model": "m", "no_answer": True})
+    r = _turn(client, _new_session(client), "送料はいくらですか？")
+    assert r["source"] == "llm" and r["reply"].strip() and r["form"] is not None
+    monkeypatch.setattr(main, "_run_llm", lambda h, s: {"text": "", "raw": "", "trace": [], "model": "m"})
+    r = _turn(client, _new_session(client), "送料はいくらですか？")
+    assert r["source"] == "faq" and r["reply"].strip()          # ルールの兜底回答（公式 FAQ）
+
+
+def test_v15_llm_answer_removes_rule_form(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_run_llm", lambda h, s: {"text": "晴れです", "raw": "晴れです", "trace": [], "model": "m"})
+    r = _turn(client, _new_session(client), "よくわからない曖昧な質問です")
+    assert r["source"] == "llm" and r["form"] is None and r["solved"] is True
+
+
+def test_v15_stream_strips_no_answer_mark(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    monkeypatch.setattr(main, "_stream_llm", lambda h, s, info=None: iter(["[[NO_", "ANSWER]]申し訳", "ございません"]))
+    sid = _new_session(client)
+    raw = client.post(f"/api/sessions/{sid}/turn/stream", json={"text": "駐車場はありますか？"}).text
+    assert "NO_ANSWER" not in raw                                # 増分にも最終 HTML にも印は出ない
+    done = _stream(client, _new_session(client), "駐車場はありますか？")
+    assert done["form"] and done["solved"] is False and done["reply"] == "申し訳ございません"
+    with main.db() as conn:
+        meta = json.loads(conn.execute("SELECT meta FROM messages WHERE role = 'bot' ORDER BY id DESC").fetchone()[0])
+    assert meta["raw"] == "申し訳ございません" and meta["form"]["status"] == "open"
+
+
+def test_v15_ack_and_agent_messages_not_counted_as_questions(client):
+    sid, _ = _inquire(client)
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "回答"})
+    st = client.get("/api/admin/stats").json()["stats"]
+    assert st["questions"] == 1 and st["open_tickets"] == 1
+    gaps = [m.get("gap") for m in client.get(f"/api/admin/sessions/{sid}").json()["messages"] if m["role"] == "bot"]
+    assert gaps[-1] == []                                        # 受付のお知らせは改善候補にしない
+
+
+# ---------- v16：担当者の回答を AI で下書きする（docs/improvements-v16.md） ----------
+
+@pytest.fixture()
+def drafting(client, monkeypatch):
+    """AI を接続済みにし、call_claude の呼び出しを記録して決まった下書きを返す。"""
+    calls = []
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+
+    def _fake(key, base_url, system, messages, max_tokens=1024, purpose="test", session_id=None):
+        calls.append({"system": system, "messages": messages, "purpose": purpose, "session_id": session_id})
+        return calls[0].get("reply", "お問い合わせありがとうございます。【要確認：配達日】にお届けします。")
+    monkeypatch.setattr(main, "call_claude", _fake)
+    return calls
+
+
+def _llm_count():
+    with main.db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?",
+                           ("llm_count:" + main.time.strftime("%Y-%m-%d"),)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def test_v16_draft_requires_login_and_inquiry(client, drafting):
+    sid = _new_session(client)
+    _turn(client, sid, "担当者と話したい")
+    assert client.post(f"/api/admin/sessions/{sid}/draft").status_code == 401
+    _login(client)
+    assert client.post(f"/api/admin/sessions/{sid}/draft").status_code == 400     # フォーム未送信
+    assert client.post("/api/admin/sessions/nope/draft").status_code == 404
+    assert drafting == []
+
+
+def test_v16_draft_needs_ai(client, monkeypatch):
+    sid, _ = _inquire(client)
+    _login(client)
+    r = client.post(f"/api/admin/sessions/{sid}/draft")
+    assert r.status_code == 400 and "未接続" in r.json()["detail"]
+    assert client.get(f"/api/admin/sessions/{sid}").json()["llm_enabled"] is False
+
+
+def test_v16_draft_material_and_result(client, drafting):
+    sid = _new_session(client)
+    _turn(client, sid, "注文照会 100001")
+    _turn(client, sid, "tanaka@example.com")
+    r = _turn(client, sid, "今日の天気はどうですか")
+    _submit(client, sid, r, body="雨の日も配達されますか？", email="secret@example.com")
+    _login(client)
+    before = _llm_count()
+    d = client.post(f"/api/admin/sessions/{sid}/draft").json()
+    assert d["draft"].startswith("お問い合わせありがとうございます") and d["needs_check"] is True
+    assert d["forced"] is False
+    assert _llm_count() == before + 1                              # 1 日の AI 上限に数える
+    call = drafting[0]
+    assert call["purpose"] == "draft" and call["session_id"] == sid
+    material = call["messages"][0]["content"]
+    assert "雨の日も配達されますか？" in material and "今日の天気はどうですか" in material
+    assert "tanaka@example.com" not in material and "secret@example.com" not in material   # アドレスは送らない
+    assert main.EMAIL_MASK in material
+    assert 'reason="AI 回答不可"' in material and 'lang="ja"' in material
+    rules, kb = call["system"]
+    assert "下書き" in rules["text"] and "結果を約束しない" in rules["text"]
+    assert kb["text"].startswith("# ナレッジベース") and kb["cache_control"] == {"type": "ephemeral"}
+    # 下書きは保存も送信もしない
+    msgs = client.get(f"/api/admin/sessions/{sid}").json()["messages"]
+    assert not any(m["role"] == "agent" for m in msgs)
+
+
+def test_v16_draft_marks_forced_topics(client, drafting):
+    sid, _ = _inquire(client, "届いた商品が不良品でした")
+    _login(client)
+    d = client.post(f"/api/admin/sessions/{sid}/draft").json()
+    assert d["forced"] is True and d["draft"].startswith(main.DRAFT_FORCED_NOTE)
+
+
+def test_v16_draft_chinese_inquiry(client, drafting):
+    sid = _new_session(client)
+    r = _turn(client, sid, "我要退款")
+    _submit(client, sid, r, body="订单100003退款")
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/draft")
+    assert 'lang="zh"' in drafting[0]["messages"][0]["content"]
+
+
+def test_v16_draft_failure_refunds_quota(client, monkeypatch):
+    monkeypatch.setattr(main, "current_api_key", lambda: "k")
+    def _boom(*a, **k):
+        raise main.HTTPException(502, "AI モデルのサービスがエラーを返しました")
+    monkeypatch.setattr(main, "call_claude", _boom)
+    sid, _ = _inquire(client)
+    _login(client)
+    before = _llm_count()
+    assert client.post(f"/api/admin/sessions/{sid}/draft").status_code == 502
+    assert _llm_count() == before
+
+
+def test_v16_draft_rate_limited(client, drafting):
+    sid, _ = _inquire(client)
+    _login(client)
+    codes = [client.post(f"/api/admin/sessions/{sid}/draft").status_code for _ in range(main.DRAFT_RATE_PER_MIN + 1)]
+    assert codes[-1] == 429 and set(codes[:-1]) == {200}
+
+
+def test_v16_reply_records_draft_use(client):
+    sid, _ = _inquire(client)
+    _login(client)
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "回答です", "draft_used": True})
+    client.post(f"/api/admin/sessions/{sid}/reply", json={"text": "追記です"})
+    agents = [m for m in client.get(f"/api/admin/sessions/{sid}").json()["messages"] if m["role"] == "agent"]
+    assert [m["meta"]["draft"] for m in agents] == [True, False]
+    up = client.get(f"/api/sessions/{sid}/updates").json()["messages"]
+    assert all("draft" not in m and "meta" not in m for m in up)       # お客様には見せない
+
+
+def test_v16_customer_prompt_unchanged_by_split(client):
+    kb = main.load_kb()
+    prompt = main.build_system_prompt(kb)
+    assert prompt.endswith(main.kb_reference_text().split("# ナレッジベース", 1)[1])
+    assert "# 回答ルール" in prompt and "# 回答ルール" not in main.kb_reference_text()

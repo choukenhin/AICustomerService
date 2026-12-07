@@ -7,6 +7,8 @@ API キーや通信は不要（render_llm_text は純粋関数）。
 import pathlib
 import sys
 
+import pytest
+
 BACKEND = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 
@@ -179,3 +181,38 @@ def test_b4_markdown_link_is_safe():
     assert "<img" not in out and 'href="https://e.com"' in out
     out = agent.render_llm_text('https://e.com/"onmouseover="alert(1)')
     assert 'onmouseover="' not in out
+
+
+# ---------- v15：AI が答えられないときの印（NO_ANSWER） ----------
+
+def test_v15_split_no_answer():
+    assert agent.split_no_answer("[[NO_ANSWER]]申し訳ございません") == ("申し訳ございません", True)
+    assert agent.split_no_answer("  [[NO_ANSWER]]\n申し訳") == ("申し訳", True)
+    assert agent.split_no_answer("送料は 500 円です") == ("送料は 500 円です", False)
+    # モデルが印を末尾に書いても取り除いて印として扱う（画面に [[NO_ANSWER]] が出ていた不具合）
+    assert agent.split_no_answer("ご連絡ください。\n\n[[NO_ANSWER]]") == ("ご連絡ください。", True)
+
+
+@pytest.mark.parametrize("chunks,text,no_answer", [
+    (["[[NO_", "ANSWER]]", "申し訳", "ございません"], "申し訳ございません", True),
+    (["[[NO_ANSWER]]申し訳"], "申し訳", True),
+    (["送料は", "500円"], "送料は500円", False),
+    (["[", "注意]", "です"], "[注意]です", False),               # 印に似た書き出しでも印でなければそのまま
+    (["["], "[", False),                                          # 印の途中で終わった短い回答
+    (["[[NO_ANSWER]]"], "", True),
+    (["ご連絡ください。", "\n\n[[NO", "_ANSWER]]"], "ご連絡ください。\n\n", True),   # 末尾の印
+    (["ご連絡", "ください。[", "[NO_ANSWER]]"], "ご連絡ください。", True),
+])
+def test_v15_strip_no_answer_stream(chunks, text, no_answer):
+    info = {}
+    out = list(agent.strip_no_answer_stream(iter(chunks), info))
+    assert "".join(out) == text
+    assert info["no_answer"] is no_answer
+    assert all("NO_ANSWER" not in c for c in out)                 # 印は一度もお客様に流れない
+
+
+def test_v15_agent_reply_reports_no_answer():
+    out = agent.Agent(_Client(resp=_Resp("[[NO_ANSWER]]お答えできません")), "sys").reply([{"role": "user", "content": "x"}])
+    assert out["no_answer"] is True and out["raw"] == "お答えできません" and "NO_ANSWER" not in out["text"]
+    out = agent.Agent(_Client(resp=_Resp("送料は無料です")), "sys").reply([{"role": "user", "content": "x"}])
+    assert out["no_answer"] is False

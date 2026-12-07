@@ -8,9 +8,25 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 
 .admin-stats { grid-template-columns: repeat(7, minmax(0, 1fr)); padding-top: 12px; }
 .admin-stats div { background: var(--card); border: 1px solid var(--line); }
+/* PC では数字と項目名を 1 行に並べて、会話ログに高さを回す */
+@media (min-width: 861px) {
+  .admin-stats { gap: 8px; }
+  .admin-stats div { flex-direction: row; align-items: baseline; gap: 8px; padding: 6px 10px; min-width: 0; }
+  .admin-stats b { font-size: 17px; flex: none; }
+  .admin-stats span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
 
 /* リアルタイム監視：会話一覧 | 会話ログ | 分析 */
-.monitor-grid { flex: 1; display: grid; grid-template-columns: 300px 1fr 340px; gap: 12px; min-height: 0; }
+.monitor-grid { flex: 1; display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 12px; min-height: 0; }
+/* 「分析を隠す」：分析パネルを畳んで会話ログを広く（PC のみ。状態は localStorage） */
+@media (min-width: 861px) {
+  body.wide-detail .monitor-grid { grid-template-columns: 280px minmax(0, 1fr); }
+  body.wide-detail .analysis { display: none; }
+}
+.detail-head-buttons { display: flex; gap: 6px; flex: none; }
+#d-wide.on { background: var(--primary-soft); color: var(--primary); border-color: var(--primary); }
+/* 会話ログの吹き出しは広めに（お客様画面の 80% より広く） */
+#d-messages .msg { max-width: 88%; }
 .list-block, .detail-block { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .list-head { display: flex; gap: 6px; margin-bottom: 6px; }
 .list-head input, .settings-block input {
@@ -111,9 +127,15 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 .price { color: var(--red); }
 
 @media (max-width: 1200px) {
-  .monitor-grid { grid-template-columns: 260px 1fr; }
+  .monitor-grid { grid-template-columns: 260px minmax(0, 1fr); }
   .analysis { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); }
-  .admin-stats { grid-template-columns: repeat(3, 1fr); }
+  .admin-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* 861〜1200px（PC の狭い画面）だけ：分析が下に回る分、会話ログの高さを確保してタブ全体をスクロール。
+   スマートフォン（860px 以下）に効くと一覧がスクロールできなくなるので、範囲を限る */
+@media (min-width: 861px) and (max-width: 1200px) {
+  .monitor-grid { flex: none; grid-template-rows: max(480px, calc(100vh - 200px)) auto; }
+  #tab-monitor { overflow-y: auto; }
 }
 
 /* 注文（v6） */
@@ -291,3 +313,19 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 .ntf-toggle input { flex: none; width: auto; padding: 0; }
 .ntf-table td:not(:first-child), .ntf-table th:not(:first-child) { text-align: left; }
 .ntf-err { font-size: 11px; white-space: normal; margin-top: 2px; }
+
+/* v15：担当者として回答（お問い合わせフォームが送信された会話） */
+.reply-box { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); flex: none; }
+.reply-box[hidden] { display: none; }
+.reply-box textarea {
+  font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); resize: vertical;
+  background: var(--bg); color: var(--text); outline: none; min-height: 52px;
+}
+.reply-box textarea:focus { border-color: var(--green); }
+/* 入力中・入力済みのときだけ広げる（普段は会話ログに高さを回す） */
+.reply-box textarea:focus, .reply-box textarea:not(:placeholder-shown) { min-height: 140px; }
+.reply-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.reply-actions .primary { background: var(--green); border-color: var(--green); }
+.ticket-body { white-space: pre-wrap; word-break: break-word; }
+/* v16：AI で下書き */
+.reply-buttons { display: flex; gap: 8px; flex: none; }

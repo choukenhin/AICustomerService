@@ -52,6 +52,7 @@
 
   // ---------- タブ ----------
   let activeTab = "monitor";
+  let draftBusy = false, draftUsed = false;     // v16：AI の下書きを作成中か・今の回答欄が下書きを使っているか
   document.querySelectorAll(".tab").forEach(t => t.onclick = () => showTab(t.dataset.tab));
   function showTab(name) {
     activeTab = name;
@@ -231,7 +232,12 @@
   }
 
   async function openSession(id, keepSelection, focusMid) {
-    if (id !== currentId) { selectedMsgId = null; userPicked = false; }
+    if (id !== currentId) {
+      selectedMsgId = null; userPicked = false;
+      $("#d-reply-text").value = "";            // v15：別の会話に回答の下書きを送らないように
+      $("#d-reply-note").textContent = "";
+      draftUsed = false;
+    }
     currentId = id;
     document.querySelectorAll("#session-list li").forEach(li => li.classList.toggle("active", li.dataset.id === id));
     let data;
@@ -248,20 +254,26 @@
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
     const filterCat = $("#cat-filter").value;
     box.innerHTML = data.messages.map(m => {
-      const isBot = m.role === "bot";
-      const body = isBot ? sanitizeHtml(m.content) : esc(m.content);   // bot はサニタイズ、お客様はテキスト表示
-      const mcat = !isBot && m.meta ? m.meta.category : null;
+      const isBot = m.role === "bot", isAgent = m.role === "agent";
+      // bot・担当者の回答はサニタイズ、お客様はテキスト表示
+      const body = isBot || isAgent ? sanitizeHtml(m.content) : esc(m.content);
+      const mcat = !isBot && !isAgent && m.meta ? m.meta.category : null;
       // v10/v11：お客様の評価・改善候補。未対応なら「FAQ を登録・修正」「対応不要」ボタンを付ける
       const fbMark = isBot ? gapMark(m) : "";
       const gapOpen = isBot && (m.gap || []).length && !(m.meta && m.meta.review);
-      const meta = isBot
-        ? `回答元：${SOURCE[m.source] || "-"}${m.meta && m.meta.solved ? " · 解決" : ""}${fbMark}`
+      // v15：お問い合わせフォームを出した回答
+      const form = isBot && m.meta && m.meta.form;
+      const formMark = form ? ` · <span class="badge ${form.status === "sent" ? "" : "orange"}">フォーム${form.status === "sent" ? "送信済み" : "表示（未送信）"}</span>` : "";
+      const meta = isAgent ? "担当者の回答" + (m.meta && m.meta.draft ? " · AI の下書きを使用" : "")
+        : isBot
+        ? `回答元：${SOURCE[m.source] || "-"}${m.meta && m.meta.solved ? " · 解決" : ""}${formMark}${fbMark}`
         : [catBadge(mcat), m.intent && esc(m.intent), m.sentiment && m.sentiment !== "中立" && `<span class="senti">${esc(m.sentiment)}</span>`].filter(Boolean).join(" · ");
       // 要件 F-4：絞り込み中は、その分類のメッセージを強調表示
       const hit = (filterCat && mcat === filterCat ? "cat-hit" : "") + (gapOpen ? " fb-bad" : "")
         + (m.id === focusMid ? " flash" : "");
-      return `<div class="msg ${isBot ? "bot" : "user clickable"} ${hit} ${m.id === selectedMsgId ? "selected" : ""}" data-mid="${m.id}">
-        <div class="avatar">${isBot ? "AI" : "客"}</div>
+      const cls = isAgent ? "agent" : isBot ? "bot" : "user clickable";
+      return `<div class="msg ${cls} ${hit} ${m.id === selectedMsgId ? "selected" : ""}" data-mid="${m.id}">
+        <div class="avatar">${isAgent ? "担当" : isBot ? "AI" : "客"}</div>
         <div class="bubble-wrap">
           <div class="bubble">${body}</div>
           <div class="meta-line">${fmtTime(m.created_at)}${meta ? " · " + meta : ""}</div>
@@ -275,6 +287,8 @@
     box.querySelectorAll(".msg.user").forEach(el => el.onclick = () => {
       userPicked = true;
       selectMessage(Number(el.dataset.mid));
+      // 分析を隠しているときにメッセージを選んだら、分析パネルを再表示する（PC）
+      if (document.body.classList.contains("wide-detail") && innerWidth > 860) $("#d-wide").click();
       openSheet();
     });
     box.querySelectorAll(".fb-fix").forEach(b => b.onclick = ev => {
@@ -294,7 +308,73 @@
     if (!userPicked && users.length) selectedMsgId = users[users.length - 1].id;
     selectMessage(selectedMsgId);
     renderSessionTickets(data.tickets);
+    // v15：お問い合わせフォームが送信された会話だけ、担当者として回答できる
+    const canReply = (data.tickets || []).some(t => t.body != null);
+    if ($("#d-reply").hidden === canReply) $("#d-reply-note").textContent = "";
+    $("#d-reply").hidden = !canReply;
+    // v16：AI の下書き（AI 未接続なら押せない）
+    if (!draftBusy) {
+      $("#d-reply-draft").disabled = !data.llm_enabled;
+      $("#d-reply-draft").title = data.llm_enabled
+        ? "会話とお問い合わせの内容から、AI が回答の下書きを作ります（送信はしません。AI モデルを 1 回呼び出します）"
+        : "AI モデルが未接続です（「AI モデル設定」で接続してください）";
+    }
   }
+
+  // v16：AI で回答の下書きを作る。下書きは回答欄に入れるだけで、送信は担当者が確認してから行う
+  $("#d-reply-text").addEventListener("input", () => { if (!$("#d-reply-text").value.trim()) draftUsed = false; });
+  $("#d-reply-draft").onclick = async () => {
+    if (!currentId || draftBusy) return;
+    const ta = $("#d-reply-text");
+    if (ta.value.trim() && !confirm("入力中の回答を AI の下書きで置き換えますか？")) return;
+    const sid = currentId, btn = $("#d-reply-draft");
+    draftBusy = true;
+    btn.disabled = true;
+    btn.textContent = "作成中…";
+    try {
+      const r = await api("POST", `/api/admin/sessions/${encodeURIComponent(sid)}/draft`);
+      if (sid !== currentId) return;              // 作成中に別の会話を開いた
+      ta.value = r.draft;
+      draftUsed = true;
+      $("#d-reply-note").textContent = "AI の下書きです。内容を確認・修正してから送信してください。"
+        + (r.needs_check ? "【要確認】の箇所は必ず確認して書き換えてください。" : "");
+      ta.focus();
+    } catch (e) { alert(e.message); }
+    finally {
+      draftBusy = false;
+      btn.disabled = false;
+      btn.textContent = "AI で下書き";
+    }
+  };
+
+  // v15：担当者として回答する
+  const MAIL_NOTE = {
+    queued: "お客様に「回答が届きました」のお知らせメールを送ります。",
+    throttled: "少し前にお知らせメールを送ったため、今回は送りません。",
+    no_email: "メールアドレスの登録が無いため、お客様がチャットを開いたときに表示されます。",
+    not_configured: "メール送信が未設定のため、お知らせメールは送りません（チャットには表示されます）。",
+    error: "お知らせメールを登録できませんでした（チャットには表示されます）。",
+  };
+  const replyDraft = () => !!$("#d-reply-text").value.trim() || document.activeElement === $("#d-reply-text");
+  $("#d-reply-send").onclick = async () => {
+    const text = $("#d-reply-text").value.trim();
+    if (!currentId || !text) return;
+    // v16：AI の下書きの【要確認】が残っていたら知らせる（送信は止めない）
+    if (text.includes("【要確認") && !confirm("【要確認】の箇所が残っています。このまま送信しますか？")) return;
+    if (!confirm("この内容をお客様のチャット画面に送信しますか？送信後は取り消せません。")) return;
+    const btn = $("#d-reply-send");
+    btn.disabled = true;
+    try {
+      const r = await api("POST", `/api/admin/sessions/${encodeURIComponent(currentId)}/reply`,
+                          { text, draft_used: draftUsed });
+      $("#d-reply-text").value = "";
+      draftUsed = false;
+      $("#d-reply-note").textContent = "送信しました。" + (MAIL_NOTE[r.mail] || "");
+      await openSession(currentId, true);
+      loadStats();
+    } catch (e) { alert(e.message); }
+    finally { btn.disabled = false; }
+  };
 
   function selectMessage(mid) {
     selectedMsgId = mid;
@@ -323,11 +403,30 @@
     $("#a-trace").innerHTML = (meta.trace || []).map(t => `<li><b>${esc(t.step)}</b><span>${esc(t.detail)}</span></li>`).join("") || `<li class="muted">記録なし</li>`;
   }
 
+  // v15：チケットはお問い合わせフォームの送信で作られる（body = ご相談内容。null は v14 以前のフォームを使わない記録）
+  const ticketBody = t => t.body != null ? esc(t.body) : `<span class="muted">（旧形式：フォーム未使用）</span>`;
+  const ticketMail = t => t.body == null ? "" : t.has_email ? "メール通知あり" : "メールアドレスなし";
   function renderSessionTickets(list) {
     $("#a-tickets").innerHTML = list && list.length
-      ? list.map(t => `<li><div><b>${esc(t.id)}</b> · ${esc(t.reason)} <span class="badge ${t.status === "完了" ? "" : "orange"}">${esc(t.status)}</span></div><div class="muted">${esc(t.detail)}</div></li>`).join("")
+      ? list.map(t => `<li><div><b>${esc(t.id)}</b> · ${esc(t.reason)} <span class="badge ${t.status === "完了" ? "" : "orange"}">${esc(t.status)}</span></div>
+          <div class="ticket-body">${ticketBody(t)}</div>
+          <div class="muted">${t.detail ? "きっかけの質問：" + esc(t.detail) + " · " : ""}${ticketMail(t)}${t.replies ? ` · 回答 ${t.replies} 件` : ""}</div></li>`).join("")
       : `<li class="muted">チケットはありません</li>`;
   }
+
+  // 「分析を隠す」：分析パネルを畳んで会話ログを広く表示する（PC のみ。状態はブラウザに保存）
+  const WIDE_KEY = "admin.wideDetail";
+  const setWide = (on) => {
+    document.body.classList.toggle("wide-detail", on);
+    const b = $("#d-wide");
+    b.classList.toggle("on", on);
+    b.textContent = on ? "分析を表示" : "分析を隠す";
+    try { localStorage.setItem(WIDE_KEY, on ? "1" : "0"); } catch (e) { /* 保存できなくても表示は切り替える */ }
+  };
+  let wideSaved = false;
+  try { wideSaved = localStorage.getItem(WIDE_KEY) === "1"; } catch (e) { /* 既定は表示 */ }
+  setWide(wideSaved);
+  $("#d-wide").onclick = () => setWide(!document.body.classList.contains("wide-detail"));
 
   $("#d-delete").onclick = async () => {
     if (!currentId || !confirm("この会話のすべての記録（チケットを含む）を削除しますか？削除すると元に戻せません。")) return;
@@ -347,7 +446,8 @@
     const items = await loadSessions();
     if (!items) return;
     // スマートフォンで会話ログを見ている間は、新しい会話へ勝手に切り替えない
-    if ($("#follow").checked && items.length && items[0].id !== currentId && !(isMobile() && inDetail())) {
+    // v15：担当者の回答を入力中は、新しい会話へ切り替えない
+    if ($("#follow").checked && items.length && items[0].id !== currentId && !(isMobile() && inDetail()) && !replyDraft()) {
       await openSession(items[0].id);
     } else if (currentId) {
       await openSession(currentId, true);
@@ -416,21 +516,22 @@
   async function loadTickets() {
     let data;
     try { data = await api("GET", "/api/admin/tickets?status=" + encodeURIComponent(ticketFilter)); }
-    catch (e) { $("#ticket-rows").innerHTML = `<tr><td colspan="6" class="muted">${esc(e.message)}</td></tr>`; return; }
+    catch (e) { $("#ticket-rows").innerHTML = `<tr><td colspan="7" class="muted">${esc(e.message)}</td></tr>`; return; }
     if (document.activeElement && document.activeElement.classList.contains("status-select")) return; // 変更操作中は更新しない
     $("#ticket-rows").innerHTML = data.items.length ? data.items.map(t => `
       <tr>
         <td data-label="受付番号"><b>${esc(t.id)}</b></td>
         <td data-label="種別">${esc(t.reason)}</td>
-        <td data-label="内容">${esc(t.detail)}</td>
+        <td data-label="ご相談内容"><div class="ticket-body">${ticketBody(t)}</div><div class="muted">${ticketMail(t)}</div></td>
         <td data-label="会話"><a href="#" data-sid="${esc(t.session_id)}" class="goto">${esc(t.session_title || t.session_id)}</a></td>
-        <td data-label="作成日時" class="muted">${fmt(t.created_at)}</td>
+        <td data-label="受付日時" class="muted">${fmt(t.created_at)}</td>
+        <td data-label="回答">${t.replies ? `${t.replies} 件<div class="muted">${fmt(t.last_reply_at)}</div>` : `<span class="muted">未回答</span>`}</td>
         <td data-label="ステータス">
           <select class="status-select st-${STATUSES.indexOf(t.status)}" data-tid="${esc(t.id)}">
             ${STATUSES.map(s => `<option ${s === t.status ? "selected" : ""}>${s}</option>`).join("")}
           </select>
         </td>
-      </tr>`).join("") : `<tr><td colspan="6" class="muted">チケットはありません</td></tr>`;
+      </tr>`).join("") : `<tr><td colspan="7" class="muted">チケットはありません</td></tr>`;
 
     document.querySelectorAll(".status-select").forEach(sel => sel.onchange = async () => {
       try { await api("PATCH", "/api/admin/tickets/" + encodeURIComponent(sel.dataset.tid), { status: sel.value }); }
@@ -890,7 +991,7 @@
 
   // ---------- v13：有人対応のメール通知 ----------
   const NTF_STATUS = { pending: ["送信待ち", "orange"], sent: ["送信済み", "green"], failed: ["失敗", "red"] };
-  const NTF_KIND = { handover: "有人対応", recipients_changed: "通知先の変更" };
+  const NTF_KIND = { handover: "有人対応", recipients_changed: "通知先の変更", reply_notice: "お客様への回答のお知らせ" };
   function ntfResult(type, text) {
     const r = $("#ntf-result");
     r.hidden = !text; r.className = "test-result " + type; r.textContent = text || "";

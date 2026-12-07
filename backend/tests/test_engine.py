@@ -110,7 +110,7 @@ def test_email_tries_limited(eng):
         assert r["pending"]["need"] == "email"
     r = eng.handle("wrong@example.com", r["pending"])
     assert r["pending"] is None
-    assert "有人対応" in (r["quick"] or [])
+    assert r["form"] == engine.FORM_ORDER          # v15：チャット内のフォームを出す
 
 def test_demo_email_hint(eng_demo):
     # v2 #2：デモモードでは本人確認のメールをヒント表示する
@@ -135,8 +135,7 @@ def test_refund_forced_to_human(eng, text, lang):
     assert r["handover"] is True                     # 注文番号・本人確認・理由を聞かずに引き継ぐ
     assert r["need_llm"] is False                    # AI には答えさせない
     assert r["pending"] is None
-    assert [t["reason"] for t in r["tickets"]] == ["返金申請"]
-    assert r["tickets"][0]["detail"] == text         # お客様の原文（注文番号を含む）を担当者へ渡す
+    assert r["form"] == "返金申請"                    # v15：フォームを出す（チケットは送信時に作る）
     assert r["category"] == "返品・不良"
     assert r["handling"] == "有人対応"
     assert r["lang"] == lang
@@ -146,7 +145,7 @@ def test_refund_forced_to_human(eng, text, lang):
 def test_defect_refund_is_complaint(eng):
     # 不良品の返金は 返品・クレーム として引き継ぐ（チケットは 1 件）
     r = eng.handle("不良品なので返金してください")
-    assert [t["reason"] for t in r["tickets"]] == ["返品・クレーム"]
+    assert r["form"] == "返品・クレーム"
 
 
 def test_old_refund_pending_is_dropped(eng):
@@ -155,7 +154,7 @@ def test_old_refund_pending_is_dropped(eng):
            "slots": {"orderNo": "100003", "email": "suzuki@example.com", "reason": "品質不良"}}
     r = eng.handle("申請する", old)
     assert r["pending"] is None
-    assert r["tickets"] == []
+    assert r["handover"] is False
 
 
 # ---------- 言語の一貫性（#11） ----------
@@ -180,7 +179,8 @@ def test_complaint_forced_to_human(eng, text):
     r = eng.handle(text)
     assert r["handover"] is True          # 有人対応へ引き継ぐ
     assert r["need_llm"] is False          # AI には答えさせない
-    assert len(r["tickets"]) == 1          # チケットは 1 件だけ（二重作成しない）
+    assert r["form"] == "返品・クレーム"    # v15：フォームを出す（チケットは送信時に作る）
+    assert "tickets" not in r
     assert r["category"] == "返品・不良"
 
 # v8：返品・返金の「規定の確認」は公式 FAQ の原文で答える（有人対応へ回さない・AI も使わない）
@@ -193,7 +193,8 @@ def test_complaint_forced_to_human(eng, text):
 def test_return_policy_question_answered_by_faq(eng, text, lang):
     r = eng.handle(text)
     assert r["handover"] is False
-    assert r["tickets"] == []
+    assert r["form"] is None                      # v15：規定を聞いただけなのでフォームはすぐには出さない
+    assert r["quick"] == ["有人対応"]
     assert r["need_llm"] is False                 # 返品の話題は AI に渡さない（FAQ 原文のみ）
     assert r["intent"]["type"] == "faq"
     assert "開封済み商品の返品・交換は原則としてお受けできません" in r["text"]
@@ -216,14 +217,14 @@ def test_return_request_still_forced_to_human(eng, text):
     r = eng.handle(text)
     assert r["handover"] is True
     assert r["need_llm"] is False
-    assert len(r["tickets"]) == 1
+    assert r["form"]
 
 
 def test_policy_question_without_matching_faq_goes_to_human(eng):
     # 返金の規定は公式 FAQ に無い → 推測で答えず、従来どおり有人対応
     r = eng.handle("返金の規定を教えてください")
     assert r["handover"] is True
-    assert [t["reason"] for t in r["tickets"]] == ["返金申請"]
+    assert r["form"] == "返金申請"
 
 
 def test_policy_question_during_order_flow(eng):
@@ -245,7 +246,7 @@ def test_health_forced_to_human(eng, text):
     r = eng.handle(text)
     assert r["handover"] is True
     assert r["need_llm"] is False
-    assert len(r["tickets"]) == 1
+    assert r["form"] == "健康相談"
 
 # ---------- 分類（docs/classification-requirements.md：10 分類＋対話） ----------
 
@@ -346,7 +347,7 @@ def test_forced_route_while_waiting_order_no(eng, text, kind):
     assert r["handover"] is True
     assert r["need_llm"] is False
     assert r["pending"] is None                         # 補完中の流れは終了
-    assert [t["reason"] for t in r["tickets"]] == [kind]
+    assert r["form"] == kind
 
 
 @pytest.mark.parametrize("text,kind", [
@@ -360,7 +361,7 @@ def test_forced_route_while_waiting_email(eng, text, kind):
     assert r["handover"] is True
     assert r["need_llm"] is False
     assert r["pending"] is None
-    assert [t["reason"] for t in r["tickets"]] == [kind]
+    assert r["form"] == kind
 
 
 # ---------- v5 #8：メールアドレス待ちで別の質問をしても回数に数えない ----------
@@ -392,43 +393,81 @@ def test_wrong_emails_still_limited(eng):
 
 
 # ---------- 「注文照会」ボタン：注文番号 → メール → 一致すれば注文状況 ----------
-# v6：存在しない注文番号でも同じようにメールアドレスを求め、最後は「一致しません」と答える
-#     （注文番号が存在するかどうかを推測させない）。
+# v14：存在しない注文番号はその場で伝えて再入力を求める（v6 ではメールを求め、存在するかどうかを伏せていた）。
 
 def test_order_query_button_flow(eng):
     r = eng.handle("注文照会")                              # ボタン（番号なし）
     assert r["pending"]["need"] == "orderNo"                # まず注文番号を求める
     r = eng.handle("999999", r["pending"])                  # 存在しない番号
-    assert "見つかりませんでした" not in r["text"]           # 存在しないことは言わない
-    assert r["pending"]["need"] == "email"                  # 存在する番号と同じくメールを求める
-    r = eng.handle("tanaka@example.com", r["pending"])
-    assert "一致しませんでした" in r["text"] and r["pending"]["need"] == "email"
-    r = eng.handle("100001", r["pending"])                  # 注文番号を訂正
-    assert r["pending"]["slots"]["orderNo"] == "100001"
+    assert "「999999」が見つかりませんでした" in r["text"]   # その場で伝える
+    assert r["pending"]["need"] == "orderNo"                # メールは求めず、番号の再入力を求める
+    assert "orderNo" not in r["pending"]["slots"]
+    r = eng.handle("100001", r["pending"])                  # 正しい番号
     assert r["pending"]["need"] == "email"
     assert "PVC手袋" not in r["text"]                       # この時点では注文内容を見せない
     r = eng.handle("wrong@example.com", r["pending"])       # 不一致
+    assert "メールアドレスがご注文時のものと一致しませんでした" in r["text"]
     assert "PVC手袋" not in r["text"] and r["pending"]["need"] == "email"
     r = eng.handle("tanaka@example.com", r["pending"])      # 一致 → 注文状況を表示
     assert "PVC手袋" in r["text"] and "発送済み" in r["text"]
     assert r["pending"] is None
 
 
-def test_unknown_and_wrong_email_answer_the_same(eng):
-    # 存在しない注文番号と、存在する注文番号＋誤ったメールで、応答が同じ
-    a = eng.handle("wrong@example.com", _pending(eng, "注文照会 999999"))
-    b = eng.handle("wrong@example.com", _pending(eng, "注文照会 100001"))
-    assert a["text"] == b["text"]
-    assert a["pending"]["slots"]["emailTries"] == b["pending"]["slots"]["emailTries"] == 1
+def test_unknown_order_zh(eng):
+    r = eng.handle("999999", eng.handle("查询订单")["pending"])
+    assert "未找到订单号「999999」" in r["text"] and r["pending"]["need"] == "orderNo"
+
+
+def test_unknown_order_corrected_while_waiting_email(eng):
+    # メール入力待ちの間に存在しない番号へ訂正した場合も、その場で伝える
+    p = _pending(eng, "注文照会 100001")
+    r = eng.handle("999999", p)
+    assert "見つかりませんでした" in r["text"] and r["pending"]["need"] == "orderNo"
+    assert "email" not in r["pending"]["slots"]
 
 
 def test_unknown_order_tries_limited(eng):
-    p = _pending(eng, "注文照会 999999")
-    for _ in range(engine.MAX_EMAIL_TRIES):
-        r = eng.handle("someone@example.com", p)
+    r = eng.handle("注文照会")
+    for i in range(engine.MAX_ORDER_NO_TRIES - 1):
+        r = eng.handle(f"99999{i}", r["pending"])
+        assert r["pending"]["need"] == "orderNo"
+    r = eng.handle("999998", r["pending"])
+    assert "見つかりませんでした" in r["text"] and "お問い合わせフォーム" in r["text"]
+    assert r["pending"] is None and r["form"] == engine.FORM_ORDER
+    assert r["fails"] == {"orderNo": engine.MAX_ORDER_NO_TRIES}
+
+
+def test_wrong_digits_not_counted_as_unknown(eng):
+    # 桁数違いは従来どおり「6 桁です」と伝えるだけで、回数に数えない
+    p = eng.handle("注文照会")["pending"]
+    for _ in range(engine.MAX_ORDER_NO_TRIES + 1):
+        r = eng.handle("12345", p)
         p = r["pending"]
-    assert "本人確認ができませんでした" in r["text"]
-    assert p is None
+        assert p["need"] == "orderNo" and "5 桁" in r["text"]
+    assert r["fails"] == {}
+
+
+def test_fails_survive_restarting_the_query(eng):
+    # v14（S1 の一部）：上限に達した後に注文照会をやり直しても、回数は 0 に戻らない
+    fails = {}
+    r = eng.handle("注文照会 100001", None, None, fails)
+    for _ in range(engine.MAX_EMAIL_TRIES):
+        r = eng.handle("wrong@example.com", r["pending"], None, fails)
+        fails = r["fails"]
+    assert fails == {"email": engine.MAX_EMAIL_TRIES}
+    r = eng.handle("100001 の配送状況を教えて", None, None, fails)
+    assert "本人確認ができませんでした" in r["text"] and r["pending"] is None
+    r = eng.handle("tanaka@example.com", r["pending"], None, fails)   # 正しいメールでも開示しない
+    assert "PVC手袋" not in r["text"]
+
+    fails = {"orderNo": engine.MAX_ORDER_NO_TRIES}
+    r = eng.handle("注文照会 100002", None, None, fails)
+    assert "本人確認ができませんでした" in r["text"] and r["pending"] is None
+
+
+def test_fails_unchanged_by_other_turns(eng):
+    assert eng.handle("送料はいくらですか", None, None, {"email": 2})["fails"] == {"email": 2}
+    assert eng.handle("こんにちは")["fails"] == {}
 
 
 def test_order_no_demo_hint_only_in_demo(eng, eng_demo):
@@ -493,10 +532,10 @@ def test_repo_error_is_not_reported_as_mismatch(_kb):
     r = e.handle("注文照会 100001")
     assert "確認できません" in r["text"]
     assert r["pending"] is None
-    assert "有人対応" in (r["quick"] or [])
+    assert r["form"] == engine.FORM_ORDER
 
 
-# ---------- v7：有人対応はお問い合わせフォームだけを案内する ----------
+# ---------- v7：有人対応はお問い合わせフォームだけを案内する（v15：チャット内のフォーム） ----------
 
 @pytest.mark.parametrize("text", [
     "有人対応",                       # お客様が担当者を希望
@@ -509,18 +548,28 @@ def test_repo_error_is_not_reported_as_mismatch(_kb):
 def test_handover_guides_to_form_only(eng, text):
     r = eng.handle(text)
     assert r["handover"] is True
-    assert '<a href="https://' in r["text"]                      # フォームへのリンク
-    assert "お問い合わせフォーム" in r["text"] or "咨询表单" in r["text"]
-    tid = r["tickets"][0]["id"]                                  # 管理画面の記録用チケットは作る
-    assert tid not in r["text"]                                  # 受付番号は表示しない
+    assert "<a " not in r["text"]                                # v15：外部のフォームへのリンクは出さない
+    assert "下のお問い合わせフォーム" in r["text"] or "下方的咨询表单" in r["text"]
+    assert r["form"]                                             # チャット内のフォームを出す
+    assert "tickets" not in r                                    # チケットはフォームの送信時に作る
     for ng in ("受付番号", "受理号", "おつなぎ", "转接", "@"):     # オンライン応対・メールの案内をしない
         assert ng not in r["text"], ng
 
 
-def test_form_link_without_contact_url(_kb):
-    kb = engine.Knowledge({"faqs": [], "products": [], "brand": {**engine._DEFAULT_BRAND, "contact": "javascript:alert(1)"}})
-    r = engine.Engine(kb).handle("有人対応")
-    assert "<a " not in r["text"] and "お問い合わせフォーム" in r["text"]
+@pytest.mark.parametrize("text,form", [
+    ("有人対応", engine.FORM_HUMAN),
+    ("今日の天気は？", engine.FORM_NO_ANSWER),              # ルールで識別できない
+    ("対応が遅すぎる！！！最悪", engine.FORM_HUMAN),         # 怒り → お詫び＋フォーム
+])
+def test_v15_form_reasons(eng, text, form):
+    r = eng.handle(text)
+    assert r["form"] == form
+    assert "<a " not in r["text"]
+
+
+def test_v15_no_form_for_normal_answer(eng):
+    assert eng.handle("送料はいくら？")["form"] is None
+    assert eng.handle("こんにちは")["form"] is None
 
 
 # ---------- 注文番号の入力ミス → 訂正（実際の会話ログで発生した不具合） ----------
@@ -629,3 +678,25 @@ def test_b11_ticket_ids_unique():
     ids = {engine.new_ticket_id() for _ in range(20000)}
     assert len(ids) == 20000
     assert all(i.startswith("T") for i in ids)
+
+
+# ---------- v15.1：内容が読み取れない入力は、フォームを出さずに再入力をお願いする ----------
+
+@pytest.mark.parametrize("text", ["hh", "asdf", "a", "？？？", "ああああ", "hhhhhhh", "😀", "..."])
+def test_v151_unclear_input_asks_again(eng, text):
+    r = eng.handle(text)
+    assert r["text"] == ("「いいもの本舗」カスタマーサポートです。お問い合わせ内容を確認できませんでしたので、"
+                         "恐れ入りますが、ご用件をもう一度ご入力ください。")
+    assert r["form"] is None and r["need_llm"] is False and r["handover"] is False
+    assert r["intent"]["id"] == "unclear" and r["category"] == "対話"
+
+
+@pytest.mark.parametrize("text", ["hi", "今日の天気は？", "PVC", "送料"])
+def test_v151_meaningful_input_not_unclear(eng, text):
+    assert eng.handle(text)["intent"]["id"] != "unclear"
+
+
+def test_v151_unclear_while_waiting_order_no(eng):
+    r = eng.handle("注文照会")
+    r = eng.handle("hh", r["pending"])                # 注文番号の入力待ちでは、これまでどおり番号を求める
+    assert r["intent"]["id"] == "order_query" and r["pending"]["need"] == "orderNo"

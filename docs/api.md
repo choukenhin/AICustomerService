@@ -15,6 +15,10 @@
 | POST | `/api/sessions/{id}/turn/stream` | 上記のストリーミング版（SSE） | 同上 |
 | POST | `/api/sessions/{id}/feedback` | 回答への評価を記録 | IP ごと 1 分 60 回 |
 | GET | `/api/sessions/{id}/history` | 会話の復元用に、表示する内容を返す | IP ごと 1 分 30 回 |
+| POST | `/api/sessions/{id}/inquiry` | お問い合わせフォームの送信（v15）。ここでチケットを作る | IP ごと 1 分 5 回・1 時間 20 回 |
+| GET | `/api/sessions/{id}/updates` | 担当者の回答の確認（v15） | IP ごと 1 分 30 回 |
+| POST | `/api/resume` | お知らせメールのリンクのトークンを会話 ID に引き換える（v15） | IP ごと 1 分 10 回 |
+| POST | `/api/sessions/{id}/end` | 「新しい会話」で問い合わせ中の会話を終える。お知らせのリンクを無効にする（v15） | IP ごと 1 分 20 回 |
 
 > 対話処理はすべてサーバー側で行います。ブラウザは入力テキストを送るだけで、意図判定・業務処理・AI 呼び出し・返信 HTML の生成・ログ/チケットの保存はすべてバックエンドが行います（偽造・保存型 XSS の防止）。
 
@@ -44,13 +48,15 @@
   "handover": false,            // 有人対応へ転送したか
   "solved": true,               // 解決扱いか（自動判定。AI の回答拒否・文字数の上限で途中までの回答は false）
   "source": "faq",              // rule / faq / llm
-  "message_id": 42              // bot メッセージ ID（評価に使う）
+  "message_id": 42,             // bot メッセージ ID（評価・フォームの送信に使う）
+  "form": null                  // v15：回答の下にお問い合わせフォームを出すとき {"status": "open", "lang": "ja"}
 }
 ```
 - 存在しない会話 ID の場合は `404`
 - 会話状態（マルチターンの継続・本人確認済み）はサーバーが会話 ID 単位で保持します
 - AI がレート制限・1 日の上限・同時実行数の上限で使えないときは、ルールエンジンの回答（公式 FAQ の原文・商品カード等）に理由を注記して返し、`quick` に「有人対応」を加えます
-- 有人対応になった場合（`handover: true`）、レスポンスは変わりません。SMTP が設定されていれば、サーバーが裏で管理者にメールを送ります（v13）
+- `form` が付くのは、有人対応（返品・クレーム・健康・返金・お客様の希望・怒り）、注文照会の失敗、ルールで識別できない質問、AI が答えられなかった回答（v15）。チケットはまだ作られず、`POST /inquiry` で作られます
+- 有人対応になっても、管理者への通知（v13）はフォームが送信されるまで送りません（v15）
 
 ### POST /api/sessions/{id}/turn/stream（SSE）
 `/turn` と同じ処理を Server-Sent Events で返します。フロントはまずこちらを使い、失敗時に `/turn` へフォールバックします。
@@ -66,6 +72,23 @@
 ```
 - `message_id` は `/turn` が返した bot メッセージ ID。`helpful` は true/false
 - 評価は満足度の集計に使われます。存在しない ID は `404`
+
+### POST /api/sessions/{id}/inquiry（v15）
+```json
+{ "message_id": 42, "body": "雨の日も配達されますか？", "email": "", "consent": false }
+```
+- `message_id` は `form` が付いた回答の ID。`body` は 1〜2,000 文字。`email` は任意（書いたら `consent: true` が必要）
+- 成功すると `{"ok": true, "reply": "<受付のお知らせ>", "message_id": 43, "inquiry_active": true, "poll_sec": 30, "resume_days": 14}`。受付のお知らせは会話に bot メッセージとして保存されます
+- フォームを出していない回答・別の会話のメッセージは `404`、送信済みのフォームは `409`、1 会話 3 件（`MAX_INQUIRIES_PER_SESSION`）を超えると `429`、メールアドレスの形式・同意が無いと `400`
+- お客様にメール（受付の確認など）は送りません。管理者への通知（v13）を積みます
+
+### GET /api/sessions/{id}/updates?after={メッセージ ID}（v15）
+- `after` より新しい担当者の回答（`role: "agent"`、サーバーが escape 済みの HTML）を返します：`{"messages": [{id, role, content, created_at}], "inquiry_active": true, "poll_sec": 30, "resume_days": 14}`
+- 復元できない会話（下記の期限切れ）は `404`
+
+### POST /api/resume（v15）
+- `{"token": "…"}` → `{"id": "<会話 ID>"}`。期限切れ・無効なトークンは `404`
+- お知らせメールのリンク `/?resume=<トークン>` を開くと、画面の JS がこの POST で会話を開きます（リンクを開いただけ＝GET では何も起きないので、メールのセキュリティ製品の先読みに影響されません）。期限内は何度でも使えます
 
 ### GET /api/sessions/{id}/history
 再読み込み・EC サイト内のページ移動後に、表示中だった会話を描き直すために使います（チャットウィジェット・#28）。
@@ -108,9 +131,11 @@
 | POST | `/api/admin/messages/review` | 改善候補の対応状況を変える。`{ids: [bot メッセージ ID…], status: "resolved" \| "ignored" \| "open"}`（`open` で未対応に戻す。最大 500 件。存在しない ID は無視） |
 | GET | `/api/admin/categories` | 分類の定義（表示順・名称・説明）。会話一覧の分類の絞り込みに使う |
 | GET | `/api/admin/stats` | 統計と分類ごとの会話数（全メッセージを集計するため、管理画面は 30 秒ごとに取得） |
-| GET | `/api/admin/sessions/{id}` | 会話の詳細（メッセージ・分析データ・チケット） |
+| GET | `/api/admin/sessions/{id}` | 会話の詳細（メッセージ・分析データ・チケット）。担当者の回答は `role: "agent"`。`llm_enabled`（v16：AI の下書きボタン用） |
+| POST | `/api/admin/sessions/{id}/draft` | 担当者の回答の下書きを AI で作る（v16）。保存・送信はしない。`{"draft", "forced"（返品・クレーム・健康・返金なら true。先頭に【要確認】の注意書き）, "needs_check"（【要確認】を含むか）}`。お問い合わせフォームが送信された会話だけ（それ以外・AI 未接続は `400`）。1 日の AI 上限に数える（失敗時は戻す）。IP ごと 1 分 10 回。お客様のメールアドレス・注文データは AI に送らない |
+| POST | `/api/admin/sessions/{id}/reply` | 担当者として回答する（v15）。`{"text": "…", "draft_used": false}`（v16：AI の下書きを使ったか。管理画面の記録だけ）（1〜2,000 文字、改行可）。お問い合わせフォームが送信された会話だけ（それ以外は `400`）。未対応のチケットは対応中になる（完了は手動）。応答の `mail`：`queued`（お客様にお知らせメールを積んだ）／`throttled`（30 分以内に送ったので省略）／`no_email`／`not_configured`（SMTP・`PUBLIC_BASE_URL` 未設定）／`error` |
 | DELETE | `/api/admin/sessions/{id}` | 会話の削除（メッセージ・チケットを含む） |
-| GET | `/api/admin/tickets` | チケット一覧。`?status=未対応` などで絞り込み |
+| GET | `/api/admin/tickets` | チケット一覧。`?status=未対応` などで絞り込み。v15：`body`（ご相談内容。NULL は v14 以前の記録）・`has_email`（メールアドレスの有無。アドレス自体は返さない）・`replies`・`last_reply_at` |
 | PATCH | `/api/admin/tickets/{id}` | ステータス変更。`{"status": "対応中"}`（未対応 / 対応中 / 完了） |
 | GET | `/api/admin/orders` | 注文一覧（新しい順）。`?q=`（注文番号・メールアドレス・商品名）、`?status=`、`?limit=`（最大 500）・`?offset=`。メールアドレスは伏せ字（`ta****@example.com`） |
 | GET | `/api/admin/orders/{注文番号}` | 注文の詳細（メールアドレス・明細・配送履歴） |

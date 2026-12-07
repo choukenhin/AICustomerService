@@ -76,9 +76,24 @@
               <div class="detail-title" id="d-title"></div>
               <div class="muted" id="d-meta"></div>
             </div>
-            <button id="d-delete" class="danger">会話を削除</button>
+            <span class="detail-head-buttons">
+              <button id="d-wide" class="pc-only" type="button" title="右の分析パネルを隠して、会話ログを広く表示します">分析を隠す</button>
+              <button id="d-delete" class="danger">会話を削除</button>
+            </span>
           </div>
           <div id="d-messages" class="messages"></div>
+          <!-- v15：担当者として回答（お問い合わせフォームが送信された会話だけ） -->
+          <div id="d-reply" class="reply-box" hidden>
+            <label for="d-reply-text" class="muted">担当者として回答（お客様のチャット画面に「担当者より」として表示されます）</label>
+            <textarea id="d-reply-text" rows="2" maxlength="2000" placeholder="回答を入力してください。急ぎでなくてかまいません。"></textarea>
+            <div class="reply-actions">
+              <span class="muted" id="d-reply-note"></span>
+              <span class="reply-buttons">
+                <button id="d-reply-draft" type="button" title="会話とお問い合わせの内容から、AI が回答の下書きを作ります（送信はしません）">AI で下書き</button>
+                <button id="d-reply-send" class="primary" type="button">回答を送信</button>
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -127,7 +142,7 @@
         <button class="filter" data-status="完了">完了</button>
       </div>
       <table class="ticket-table rwd-cards">
-        <thead><tr><th>受付番号</th><th>種別</th><th>内容</th><th>会話</th><th>作成日時</th><th>ステータス</th></tr></thead>
+        <thead><tr><th>受付番号</th><th>種別</th><th>ご相談内容</th><th>会話</th><th>受付日時</th><th>回答</th><th>ステータス</th></tr></thead>
         <tbody id="ticket-rows"></tbody>
       </table>
     </div>

@@ -56,12 +56,14 @@ EC サイトのページ
   | 方向 | type | 意味 |
   |---|---|---|
   | iframe → EC ページ | `ais:close` | 閉じる（✕・Esc） |
-  | iframe → EC ページ | `ais:bot` | 回答が届いた（閉じていれば未読数を増やす） |
+  | iframe → EC ページ | `ais:bot` | 回答が届いた（閉じていれば未読数を増やす）。担当者の回答（v15）も |
+  | iframe → EC ページ | `ais:waiting` | 担当者に問い合わせ中（v15。`until` = 期限のミリ秒）。EC ページの `localStorage` に期限だけを保存する |
+  | iframe → EC ページ | `ais:done` | 問い合わせ中の会話を終えた（v15） |
   | EC ページ → iframe | `ais:open` | 開いた（PC では入力欄にフォーカス） |
 
   EC ページ側は送信元が iframe かつチャットのオリジンであることを確認する。iframe 側から送るのは種類だけで、会話内容は送らない
-- iframe は初めて開いたときに作るので、チャットを使わない訪問者には負荷をかけない
-- 会話の復元：会話 ID を iframe の `sessionStorage` に保存し、読み込み時に `GET /api/sessions/{id}/history` で描き直す
+- iframe は初めて開いたときに作るので、チャットを使わない訪問者には負荷をかけない。v15：担当者に問い合わせ中（`ais:waiting` の期限内）なら、閉じたまま iframe を読み込んでおき、担当者の回答が届いていればボタンに未読の数を出す
+- 会話の復元：会話 ID を iframe の `sessionStorage` に保存し、読み込み時に `GET /api/sessions/{id}/history` で描き直す。v15：お問い合わせを送信した会話は `localStorage`（`ais-inquiry`）にも保存し、タブを閉じても 14 日間開ける。iframe（第三者のドメイン）の保存領域はブラウザによって分けられたり消されたりする（Safari は 7 日間操作が無いと消す等）ので、確実に届けたい場合はお知らせメールを使う
 
 ## セキュリティ
 

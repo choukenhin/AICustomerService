@@ -38,7 +38,54 @@ def model_for(simple: bool) -> str:
     return MODEL_SIMPLE if simple else MODEL
 
 REFUSAL_REPLY = ("申し訳ございません。このご質問にはお答えできません。"
-                 "お手数ですが、お問い合わせフォームからご連絡ください。")
+                 "お手数ですが、下のお問い合わせフォームからご連絡ください。")
+
+# v15：AI が答えられない（ナレッジに根拠が無い）ときに回答の先頭に書かせる印。
+# 表示前に取り除き、回答の下にお問い合わせフォームを出す（build_system_prompt の回答ルール）。
+NO_ANSWER_MARK = "[[NO_ANSWER]]"
+
+
+def split_no_answer(raw: str) -> tuple[str, bool]:
+    """回答から NO_ANSWER_MARK を取り除く。(本文, 答えられなかったか) を返す。
+
+    指示は「先頭に書く」だが、モデルが末尾や途中に書くことがあるため、どこにあっても取り除いて印として扱う。"""
+    if NO_ANSWER_MARK not in raw:
+        return raw, False
+    return raw.replace(NO_ANSWER_MARK, "").strip(), True
+
+
+def _mark_prefix_len(s: str) -> int:
+    """s の末尾が NO_ANSWER_MARK の書き出し（途中まで）になっている長さ。"""
+    for k in range(min(len(s), len(NO_ANSWER_MARK) - 1), 0, -1):
+        if s.endswith(NO_ANSWER_MARK[:k]):
+            return k
+    return 0
+
+
+def strip_no_answer_stream(chunks, info: Optional[dict] = None):
+    """ストリーミングの回答から NO_ANSWER_MARK を取り除いて流す（印がお客様の画面に一瞬でも出ないように）。
+
+    印は先頭・末尾・途中のどこにあっても取り除く。印の書き出しに見える末尾は、印かどうか決まるまで溜めておく。
+    info["no_answer"] に結果を設定する。"""
+    buf = ""
+    started = False                        # 本文を流し始めたか（先頭の空白・改行は流さない）
+    found = False
+    for chunk in chunks:
+        buf += chunk
+        if NO_ANSWER_MARK in buf:
+            found = True
+            buf = buf.replace(NO_ANSWER_MARK, "")
+        if not started:
+            buf = buf.lstrip()
+        k = _mark_prefix_len(buf)
+        out, buf = (buf[:-k], buf[-k:]) if k else (buf, "")
+        if out:
+            started = True
+            yield out
+    if info is not None:
+        info["no_answer"] = found
+    if buf:
+        yield buf                          # 印の途中に見える短い末尾（「[」だけ等）はそのまま流す
 
 
 # ============================================================
@@ -134,11 +181,14 @@ class Agent:
         """
         resp = self.client.messages.create(**self._params(history))
         raw, refusal = response_text(resp)
+        raw, no_answer = split_no_answer(raw)          # v15
         truncated = getattr(resp, "stop_reason", None) == "max_tokens"
         trace = [{"step": "AI モデル", "detail": f"{self.model} が回答（ナレッジ付き）"
-                  + ("・回答拒否" if refusal else "") + ("・文字数の上限で途中まで" if truncated else "")}]
+                  + ("・回答拒否" if refusal else "") + ("・ナレッジに無く回答できず" if no_answer else "")
+                  + ("・文字数の上限で途中まで" if truncated else "")}]
         return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal,
-                "truncated": truncated, "usage": llm_usage.usage_dict(getattr(resp, "usage", None))}
+                "no_answer": no_answer, "truncated": truncated,
+                "usage": llm_usage.usage_dict(getattr(resp, "usage", None))}
 
     def stream_reply(self, history: list[dict], info: Optional[dict] = None):
         """回答をトークン単位で yield する（improvements #13）。

@@ -79,7 +79,6 @@ body.front .chat { width: 100%; max-width: 760px; flex: 1; }
   flex: none; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center;
   background: var(--primary); color: #fff; font-weight: 700; font-size: 14px;
 }
-.avatar.big { width: 40px; height: 40px; }
 .chat-logo { flex: none; height: 40px; width: auto; }
 .msg.user .avatar { background: #64748b; }
 .bubble-wrap { display: flex; flex-direction: column; min-width: 0; }
@@ -112,6 +111,38 @@ body.front .chat { width: 100%; max-width: 760px; flex: 1; }
 .typing .bubble span:nth-child(2) { animation-delay: .2s; }
 .typing .bubble span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .2 } 40% { opacity: 1 } }
+
+/* v15：担当者の回答 */
+.msg.agent .avatar { background: var(--green); font-size: 12px; }
+.msg.agent .bubble { background: #ecfdf3; border: 1px solid #bbf7d0; }
+.who { font-size: 11px; color: var(--green); font-weight: 600; margin-bottom: 3px; }
+@media (prefers-color-scheme: dark) {
+  .msg.agent .bubble { background: #12261b; border-color: #1f4d32; }
+}
+
+/* v15：チャット内のお問い合わせフォーム */
+.inq {
+  margin-top: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card);
+  display: flex; flex-direction: column; gap: 8px; font-size: 13px;
+}
+.inq-title { font-weight: 700; }
+.inq-field { display: flex; flex-direction: column; gap: 4px; }
+.inq-label { font-size: 12px; color: var(--muted); }
+.inq textarea, .inq input[type="email"] {
+  font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); outline: none; resize: vertical; min-width: 0;
+}
+.inq textarea:focus, .inq input[type="email"]:focus { border-color: var(--primary); }
+.inq-help { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.inq-consent { display: flex; gap: 6px; align-items: flex-start; font-size: 12px; line-height: 1.5; }
+.inq-consent input { margin-top: 3px; }
+.inq-consent[hidden], .inq-error[hidden] { display: none; }
+.inq-error { font-size: 12px; color: var(--red); }
+.inq-send { align-self: flex-start; padding: 6px 18px; }
+.inq-sent { margin-top: 8px; font-size: 12px; color: var(--green); }
+@media (max-width: 600px) {
+  .inq textarea, .inq input[type="email"] { font-size: 16px; }   /* iOS でフォーカス時に拡大されないように */
+}
 
 .composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
 .composer input, dialog input {

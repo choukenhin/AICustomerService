@@ -62,7 +62,7 @@ cd backend
 2. 同じファイルに `_h_<id>` というメソッドを追加（`Engine._dispatch` が `_h_<意図id>` を呼びます）
    - 情報が足りない場合は `{ "ask": "項目名", "text": "質問文" }` を返すと、次のターンでお客様の入力がその項目（スロット）に入ります
    - 処理が完了したら `{ "text": "返信HTML", "solved": True }` を返します
-   - チケットを発行する場合は `{ "tickets": [self._make_ticket(種別, 内容)] }` を返します
+   - 担当者へ引き継ぐ場合は `{ "text": "…下のお問い合わせフォーム…", "form": "種別" }` を返します（v15：回答の下にフォームが出て、お客様が送信したときにその種別のチケットができます。文言は `self._form_ref(lang)` を使う）
 
 ### 返品・不良・クレーム／健康相談／返金の判定を調整する（要件③）
 `backend/engine.py` の `COMPLAINT_WORDS` / `HEALTH_WORDS` / `REFUND_WORDS` を編集します。これらは AI に答えさせず有人対応へ引き継ぎます。→ [classification-and-rules.md](classification-and-rules.md)
@@ -71,10 +71,10 @@ cd backend
 注文は DB（`orders` / `order_items` / `order_events` / `products`）から読みます（`backend/orders.py`）。
 - **データの投入**：管理画面「注文」タブの「JSON を取り込む」、または `POST /api/admin/orders/import`（形式は [api.md](api.md)）。同じ注文番号は明細・配送履歴ごと置き換えます。1 件でも不正なら何も保存しません
 - **engine との境界**：`Engine` は `get(注文番号)` を持つオブジェクト（`orders.OrderRepo`）だけを受け取ります。本番は `SqliteOrderRepo`（毎回 DB を読む）、テストは `MemoryOrderRepo`。店舗の注文システム（EC-CUBE の API 等）から直接読む場合は、同じ形の dict（`build_view` 参照）を返すクラスを作り、`main._set_kb` で渡します
-- **本人確認**：注文番号＋注文時のメールアドレス（大文字小文字・前後の空白は無視）。存在しない注文番号でも同じ応答にし、不一致は 3 回までです
+- **本人確認**：注文番号＋注文時のメールアドレス（大文字小文字・前後の空白は無視）。存在しない注文番号はその場で伝えて再入力を求めます（v14）。存在しない番号・メールの不一致はそれぞれ 1 会話 3 回まで（`MAX_ORDER_NO_TRIES` / `MAX_EMAIL_TRIES`。`sessions.order_fails` に保存）
 
 ### メール通知の文面・条件を変える
-`backend/notify.py` の `handover_mail`（有人対応の通知）・`recipients_changed_mail`（通知先の変更）で文面を、環境変数 `NOTIFY_INTERVAL_MINUTES` / `NOTIFY_DAILY_LIMIT` で送る間隔・上限を変えます。通知は `main._persist_turn` がチケットを保存したときに積みます。メールにはお客様の個人情報（会話の本文・メールアドレス）を入れないでください。
+`backend/notify.py` の `handover_mail`（お問い合わせの通知）・`reply_notice_mail`（お客様への回答のお知らせ、v15）・`recipients_changed_mail`（通知先の変更）で文面を、環境変数 `NOTIFY_INTERVAL_MINUTES` / `NOTIFY_DAILY_LIMIT` で送る間隔・上限を変えます。管理者への通知は `main.submit_inquiry`（フォームの送信）、お客様へのお知らせは `main.agent_reply`（担当者の回答）で積みます。管理者へのメールにはお客様の個人情報（会話の本文・メールアドレス）を、お客様へのメールには回答・相談の内容を入れないでください。
 
 ### AI の単価を変える
 `backend/llm_usage.py` の `PRICES`、または環境変数 `LLM_PRICES_JSON` で変更します。変更前の記録の費用は変わりません（記録時点の単価で保存）。
