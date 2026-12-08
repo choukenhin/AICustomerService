@@ -44,6 +44,22 @@
 | `PUBLIC_BASE_URL` | （なし） | 通知メールに入れるリンクの URL（例：`https://support.example.com`）。未設定なら管理者への通知はリンクなし（受付番号のみ）、お客様への回答のお知らせ（v15）は送らない |
 | `NOTIFY_INTERVAL_MINUTES` | `30` | 同じ会話からの管理者への通知、同じチケットへのお客様へのお知らせ（v15）は、この分数のあいだ 1 通だけ送る |
 | `NOTIFY_DAILY_LIMIT` | `100` | 管理者への通知（お問い合わせの受付）の 1 日あたり上限。`0` で無制限 |
+| `RAKUTEN_SERVICE_SECRET` | （なし） | 楽天 RMS の serviceSecret（v17、楽天問い合わせタブ）。次の 2 つと合わせて設定すると楽天 API を使う。未設定なら開発環境ではデモの問い合わせ、本番では「未設定」 |
+| `RAKUTEN_LICENSE_KEY` | （なし） | 楽天 RMS の licenseKey。問い合わせ管理 API のキーは **90 日で期限切れ**になるため、RMS で再発行して設定し直し、再起動する |
+| `RAKUTEN_SHOP_ID` | （なし） | 楽天の店舗 ID（回答の送信に使う） |
+| `RAKUTEN_SYNC_MINUTES` | `5` | 楽天 API を使うときの自動取得の間隔（分） |
+| `RAKUTEN_SYNC_DAYS` | `30` | 1 回の取得で読む日数（問い合わせ日が直近この日数のもの。1〜365） |
+| `RAKUTEN_RMESSE_URL` | （なし） | 問い合わせ画面の「R-Messe で開く」リンク先（https のみ） |
+| `AMAZON_IMAP_HOST` | （なし） | Amazon の購入者メッセージ（v18、Amazon 問い合わせタブ）を受け取るメールボックスの IMAP サーバー（例：`imap.gmail.com`）。次の 3 つと `SMTP_HOST` を合わせて設定するとメールで動く。未設定なら開発環境ではデモのメッセージ、本番では「未設定」 |
+| `AMAZON_IMAP_PORT` | `993` | IMAP のポート（SSL） |
+| `AMAZON_IMAP_USER` | （なし） | IMAP のアカウント（例：`amazon@会社のドメイン`）。Amazon 専用のメールボックスを推奨 |
+| `AMAZON_IMAP_PASSWORD` | （なし） | IMAP のパスワード。Google Workspace ではアプリ パスワード。画面には表示しない |
+| `AMAZON_IMAP_FOLDER` | `INBOX` | 読むフォルダ。読み取り専用で開き、既読にしない・消さない・移さない |
+| `AMAZON_EMAIL_FROM` | `AMAZON_IMAP_USER` | 回答メールの差出人。**セラーセントラルに登録したアドレス**でないと Amazon に届かない。送信は v13 の `SMTP_HOST` / `SMTP_USER` / `SMTP_PASSWORD` を使う（SMTP のアカウントがこのアドレスで送れること） |
+| `AMAZON_RELAY_DOMAINS` | `marketplace.amazon.co.jp` | 購入者の中継アドレスのドメイン（カンマ区切り）。このドメインからのメールだけを取り込み、このドメインにだけ回答を送る |
+| `AMAZON_SYNC_MINUTES` | `5` | メールで動くときの自動取得の間隔（分） |
+| `AMAZON_SYNC_DAYS` | `30` | 1 回の取得で読む日数（1〜365） |
+| `AMAZON_SELLER_CENTRAL_URL` | `https://sellercentral.amazon.co.jp/messaging/inbox` | 「セラーセントラルで開く」のリンク先（https のみ） |
 | `OSS_BUCKET` | （なし） | `deploy/backup.sh` が使用。設定するとバックアップを OSS にもアップロード（例：`oss://bucket/ai-support-backup`） |
 
 ## AI モデルの設定

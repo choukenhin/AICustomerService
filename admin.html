@@ -26,6 +26,8 @@
     <button class="tab" data-tab="knowledge">ナレッジベース</button>
     <button class="tab" data-tab="settings">AI モデル設定</button>
     <button class="tab" data-tab="notify">メール通知</button>
+    <button class="tab" data-tab="rakuten">楽天問い合わせ <span class="tab-badge" id="tab-rakuten-n" title="未対応の楽天の問い合わせ" hidden></span></button>
+    <button class="tab" data-tab="amazon">Amazon 問い合わせ <span class="tab-badge" id="tab-amazon-n" title="未対応の Amazon の問い合わせ" hidden></span></button>
   </nav>
 
   <!-- リアルタイム監視 -->
@@ -77,7 +79,7 @@
               <div class="muted" id="d-meta"></div>
             </div>
             <span class="detail-head-buttons">
-              <button id="d-wide" class="pc-only" type="button" title="右の分析パネルを隠して、会話ログを広く表示します">分析を隠す</button>
+              <button id="d-wide" class="pc-only" type="button" title="右のメッセージ分析を閉じて、会話ログと回答の入力欄を広く表示します">回答欄を広げる</button>
               <button id="d-delete" class="danger">会話を削除</button>
             </span>
           </div>
@@ -344,6 +346,118 @@
         <tbody id="ntf-recent"></tbody>
       </table>
       <p class="muted">お客様への対応は変わりません（これまでどおりお問い合わせフォームをご案内し、お客様にはメールを送りません）。通知メールには会話の本文やお客様のメールアドレスは含めず、理由・受付番号・管理画面へのリンクだけを送ります。宛先を変更すると、変更前の宛先にもお知らせします。送信サーバー・アカウント・パスワードはサーバーの環境変数で管理します。</p>
+    </div>
+  </section>
+
+  <!-- v17：楽天の問い合わせ（R-Messe）。楽天 RMS の API で取得し、担当者が回答する -->
+  <section id="tab-rakuten" class="tab-body" hidden>
+    <div class="block rk-head">
+      <div class="rk-head-text">
+        <div><b>楽天の問い合わせ</b> <span class="badge" id="rk-mode"></span> <span class="muted" id="rk-sync-meta"></span></div>
+        <div class="muted" id="rk-note"></div>
+      </div>
+      <button id="rk-sync" type="button" class="primary">今すぐ取得</button>
+    </div>
+    <div id="rk-error" class="test-result err" hidden></div>
+    <div class="rk-grid">
+      <div class="block list-block">
+        <div class="list-head">
+          <input id="rk-search" type="search" placeholder="内容・注文番号・お客様名で検索…" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="ticket-filters rk-filters">
+          <button class="filter active" data-status-filter="">すべて</button>
+          <button class="filter" data-status-filter="未対応">未対応 <span id="rk-n-未対応"></span></button>
+          <button class="filter" data-status-filter="対応中">対応中 <span id="rk-n-対応中"></span></button>
+          <button class="filter" data-status-filter="完了">完了</button>
+        </div>
+        <ul id="rk-list" class="session-list rk-list"></ul>
+      </div>
+      <div class="block detail-block rk-detail-block">
+        <div id="rk-empty" class="muted center">← 左の一覧から問い合わせを選択してください</div>
+        <div id="rk-detail" class="rk-detail" hidden>
+          <div class="detail-head">
+            <button id="rk-back" class="m-only back-btn" type="button" aria-label="問い合わせ一覧に戻る">← 一覧</button>
+            <div class="detail-head-text">
+              <div class="detail-title" id="rk-title"></div>
+              <div class="muted" id="rk-meta"></div>
+            </div>
+            <span class="detail-head-buttons">
+              <select id="rk-status" class="status-select" title="対応状況（完了にすると楽天側も完了になります）">
+                <option>未対応</option><option>対応中</option><option>完了</option>
+              </select>
+              <a id="rk-open" class="rk-open" target="_blank" rel="noopener noreferrer" hidden>R-Messe で開く</a>
+            </span>
+          </div>
+          <div id="rk-messages" class="messages rk-messages"></div>
+          <div class="reply-box">
+            <label for="rk-reply-text" class="muted">お客様への回答（楽天の問い合わせに送信されます。送信後は取り消せません）</label>
+            <textarea id="rk-reply-text" rows="2" maxlength="5000" placeholder="回答を入力してください。"></textarea>
+            <div class="reply-actions">
+              <span class="muted" id="rk-reply-note"></span>
+              <span class="reply-buttons">
+                <button id="rk-reply-draft" type="button">AI で下書き</button>
+                <button id="rk-reply-send" class="primary" type="button">楽天に送信</button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- v18：Amazon の購入者メッセージ。Amazon が転送するメールを IMAP で取得し、担当者が中継アドレスへメールで回答する -->
+  <section id="tab-amazon" class="tab-body" hidden>
+    <div class="block rk-head">
+      <div class="rk-head-text">
+        <div><b>Amazon の問い合わせ</b> <span class="badge" id="az-mode"></span> <span class="muted" id="az-sync-meta"></span></div>
+        <div class="muted" id="az-note"></div>
+      </div>
+      <button id="az-sync" type="button" class="primary">今すぐ取得</button>
+    </div>
+    <div id="az-error" class="test-result err" hidden></div>
+    <div class="rk-grid">
+      <div class="block list-block">
+        <div class="list-head">
+          <input id="az-search" type="search" placeholder="内容・注文番号・購入者名・件名で検索…" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="ticket-filters rk-filters">
+          <button class="filter active" data-status-filter="">すべて</button>
+          <button class="filter" data-status-filter="未対応">未対応 <span id="az-n-未対応"></span></button>
+          <button class="filter" data-status-filter="対応中">対応中 <span id="az-n-対応中"></span></button>
+          <button class="filter" data-status-filter="完了">完了</button>
+        </div>
+        <ul id="az-list" class="session-list rk-list"></ul>
+      </div>
+      <div class="block detail-block rk-detail-block">
+        <div id="az-empty" class="muted center">← 左の一覧から問い合わせを選択してください</div>
+        <div id="az-detail" class="rk-detail" hidden>
+          <div class="detail-head">
+            <button id="az-back" class="m-only back-btn" type="button" aria-label="問い合わせ一覧に戻る">← 一覧</button>
+            <div class="detail-head-text">
+              <div class="detail-title" id="az-title"></div>
+              <div class="muted" id="az-meta"></div>
+            </div>
+            <span class="detail-head-buttons">
+              <select id="az-status" class="status-select" title="対応状況（この画面だけの管理です。セラーセントラルの「返信不要」は向こうで操作してください）">
+                <option>未対応</option><option>対応中</option><option>完了</option>
+              </select>
+              <a id="az-open" class="rk-open" target="_blank" rel="noopener noreferrer" hidden>セラーセントラルで開く</a>
+            </span>
+          </div>
+          <div id="az-messages" class="messages rk-messages"></div>
+          <div class="reply-box">
+            <label for="az-reply-text" class="muted">購入者への回答（メールで Amazon に送り、購入者に届きます。送信後は取り消せません。URL・連絡先は書けません）</label>
+            <textarea id="az-reply-text" rows="2" maxlength="5000" placeholder="回答を入力してください。"></textarea>
+            <div class="reply-actions">
+              <span class="muted" id="az-reply-note"></span>
+              <span class="reply-buttons">
+                <button id="az-reply-draft" type="button">AI で下書き</button>
+                <button id="az-reply-send" class="primary" type="button">Amazon に送信</button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 

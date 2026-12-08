@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at     REAL NOT NULL,
     day            TEXT NOT NULL,              -- YYYY-MM-DD（サーバーのローカル時刻。日別集計用）
-    purpose        TEXT NOT NULL,              -- answer（お客様への回答）/ test（接続テスト）/ classify（改善候補の AI 分類）/ draft（v16：担当者の回答の下書き）
+    purpose        TEXT NOT NULL,              -- answer（お客様への回答）/ test（接続テスト）/ classify（改善候補の AI 分類）/ draft（v16：担当者の回答の下書き）/ rakuten_draft（v17：楽天の問い合わせの下書き）/ amazon_draft（v18）
     model          TEXT NOT NULL,
     input_tokens   INTEGER NOT NULL DEFAULT 0, -- キャッシュを使わなかった入力
     output_tokens  INTEGER NOT NULL DEFAULT 0, -- 出力（思考を含む）

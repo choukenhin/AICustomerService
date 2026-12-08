@@ -18,6 +18,8 @@
 | ナレッジベース | FAQ・商品・店舗情報の閲覧、公式サイトからの再取得、FAQ の手動登録（追加・上書き・非表示）、改善候補（👎 の回答・答えられなかった質問） |
 | AI モデル設定 | API キー・エンドポイントの設定と接続テスト、利用状況・費用（推定、米ドル） |
 | メール通知 | お問い合わせが届いたときに管理者へ送るメールの設定（通知先・テストメール・送信履歴） |
+| 楽天問い合わせ | 楽天市場の問い合わせ（R-Messe）を楽天 RMS の API で取得して表示し、担当者が回答を楽天に送る（「AI で下書き」で大まかな下書きも作れる）（v17。認証情報が無い開発環境ではデモの問い合わせ） |
+| Amazon 問い合わせ | Amazon の購入者メッセージを、Amazon が転送するメールから取得して表示し、担当者の回答をメールで Amazon の中継アドレスに送る（「AI で下書き」あり）。Amazon には購入者メッセージを読む・返信する API が無いため（v18。メール未設定の開発環境ではデモのメッセージ） |
 
 - AI モデル未接続でもルールエンジンだけで動作します（公式 FAQ の原文・商品カードを表示）
 - AI モデル接続時は、ナレッジベースをもとにお客様の言語で回答します
@@ -43,6 +45,9 @@
 | [docs/architecture.md](docs/architecture.md) | システム構成、メッセージ処理の流れ、データモデル、ディレクトリ構成 |
 | [docs/classification-requirements.md](docs/classification-requirements.md) | 問い合わせ分類の要件定義（10 分類・判定ルール・管理画面の絞り込み） |
 | [docs/classification-and-rules.md](docs/classification-and-rules.md) | 自動回答するか有人対応にするかの判定ルール |
+| [docs/rakuten-inquiry-requirements.md](docs/rakuten-inquiry-requirements.md) | 楽天の問い合わせ（R-Messe）を API で取り込み、管理画面で分析・回答の下書きをする機能の要件定義（中国語。v17 で取得・人による回答を実装。分析・AI 下書きは未実装） |
+| [docs/rakuten-inquiry-operation.md](docs/rakuten-inquiry-operation.md) | 楽天問い合わせタブの操作説明（できること・毎日の流れ・設定・ライセンスキーの更新・困ったとき）。手順書の元資料 |
+| [docs/amazon-inquiry-operation.md](docs/amazon-inquiry-operation.md) | Amazon 問い合わせタブの操作説明（仕組み・毎日の流れ・Amazon のルール・メールの設定・困ったとき）。手順書の元資料 |
 | [docs/knowledge-base.md](docs/knowledge-base.md) | ナレッジベースの取得（クローラー）、検索の仕組み、更新方法 |
 | [docs/api.md](docs/api.md) | API リファレンス（公開 API・管理 API） |
 | [docs/configuration.md](docs/configuration.md) | 環境変数・設定ファイル |
@@ -53,7 +58,7 @@
 | [docs/mail-notification.md](docs/mail-notification.md) | 有人対応のメール通知の設定手順（Google Workspace） |
 | [docs/TODO.md](docs/TODO.md) | 商用化に向けた課題一覧（中国語） |
 | [docs/bug-list.md](docs/bug-list.md) | バグ・セキュリティ検査の結果と対応状況（中国語） |
-| `docs/improvements*.md` | 各バージョンの変更記録（中国語。最新は [v16：担当者の回答の AI 下書き](docs/improvements-v16.md)、[v15：チャット内のお問い合わせフォームと担当者の回答](docs/improvements-v15.md)、[v14：注文番号の誤りをその場で案内](docs/improvements-v14.md)、[v13：有人対応のメール通知](docs/improvements-v13.md)） |
+| `docs/improvements*.md` | 各バージョンの変更記録（中国語。最新は [v18：Amazon の問い合わせタブ](docs/improvements-v18.md)、[v17：楽天の問い合わせタブ](docs/improvements-v17.md)、[v16：担当者の回答の AI 下書き](docs/improvements-v16.md)、[v15：チャット内のお問い合わせフォームと担当者の回答](docs/improvements-v15.md)、[v14：注文番号の誤りをその場で案内](docs/improvements-v14.md)、[v13：有人対応のメール通知](docs/improvements-v13.md)） |
 
 ## 技術スタック
 

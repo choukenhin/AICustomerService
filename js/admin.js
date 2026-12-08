@@ -57,13 +57,15 @@
   function showTab(name) {
     activeTab = name;
     document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
-    for (const n of ["monitor", "tickets", "orders", "knowledge", "settings", "notify"]) $("#tab-" + n).hidden = n !== name;
+    for (const n of ["monitor", "tickets", "orders", "knowledge", "settings", "notify", "rakuten", "amazon"]) $("#tab-" + n).hidden = n !== name;
     if (name === "monitor") refreshMonitor();
     if (name === "tickets") loadTickets();
     if (name === "orders") loadOrders();
     if (name === "knowledge") loadKnowledge();
     if (name === "settings") loadSettings();
     if (name === "notify") loadNotify();
+    if (name === "rakuten") rakutenTab.load();
+    if (name === "amazon") amazonTab.load();
     if (isMobile()) {
       const t = document.querySelector(".tab.active");
       if (t) t.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -159,6 +161,22 @@
   // v5 #9：集計は全メッセージを数えるため重い。一覧（3 秒ごと）とは別 API にし、30 秒ごとに取得する。
   // 削除・チケット更新など、数が変わる操作の直後はすぐに取り直す。
   const STATS_INTERVAL = 30000;
+  let gapStats = null;
+  // v11：改善候補の絞り込みの横の数。選んでいる種別の数を出す（以前は常に合計で、👎 を選ぶと合計 2・一覧 0 に見えた）
+  function renderGapBadge() {
+    const b = $("#gap-open-n"), st = gapStats;
+    if (!st || !st.gaps_open && !st.feedback_bad) { b.hidden = true; return; }
+    const f = $("#gap-filter").value;
+    const text = {
+      bad_open: `👎 未対応 ${st.feedback_bad_open}`,
+      bad: `👎 ${st.feedback_bad}`,
+      unanswered_open: `答えられず 未対応 ${st.unanswered_open}`,
+    }[f] || `未対応 ${st.gaps_open}`;
+    b.hidden = false;
+    b.textContent = text;
+    b.title = `未対応の改善候補 ${st.gaps_open} 件：👎 ${st.feedback_bad_open} 件・答えられなかった質問 ${st.unanswered_open} 件`
+      + `（両方に当たる回答は合計では 1 件と数える）。👎 の総数（対応済みを含む）${st.feedback_bad} 件`;
+  }
   let catCounts = {};
   let statsAt = 0;
   async function loadStats() {
@@ -172,8 +190,8 @@
     $("#st-questions").textContent = st.questions;
     $("#st-rate").textContent = st.solve_rate == null ? "-" : st.solve_rate + "%";
     $("#st-sat").textContent = st.satisfaction == null ? "-" : `${st.satisfaction}%（${st.feedback_count}件）`;
-    $("#gap-open-n").hidden = !st.gaps_open;                  // v11：未対応の改善候補の数（絞り込みの目安）
-    $("#gap-open-n").textContent = st.gaps_open ? `未対応 ${st.gaps_open}` : "";
+    gapStats = st;
+    renderGapBadge();
     $("#st-llm").textContent = st.llm;
     $("#st-handover").textContent = st.handover;
     $("#st-tickets").textContent = st.open_tickets;
@@ -414,13 +432,14 @@
       : `<li class="muted">チケットはありません</li>`;
   }
 
-  // 「分析を隠す」：分析パネルを畳んで会話ログを広く表示する（PC のみ。状態はブラウザに保存）
+  // 「回答欄を広げる」：分析パネルを畳んで会話ログと回答の入力欄を広く表示する（PC のみ。状態はブラウザに保存）
   const WIDE_KEY = "admin.wideDetail";
   const setWide = (on) => {
     document.body.classList.toggle("wide-detail", on);
     const b = $("#d-wide");
     b.classList.toggle("on", on);
-    b.textContent = on ? "分析を表示" : "分析を隠す";
+    b.textContent = on ? "元の表示に戻す" : "回答欄を広げる";
+    b.title = on ? "右にメッセージ分析を表示します" : "右のメッセージ分析を閉じて、会話ログと回答の入力欄を広く表示します";
     try { localStorage.setItem(WIDE_KEY, on ? "1" : "0"); } catch (e) { /* 保存できなくても表示は切り替える */ }
   };
   let wideSaved = false;
@@ -465,6 +484,7 @@
   $("#gap-filter").onchange = () => {
     $("#gap-filter").blur();
     $("#gap-filter").classList.toggle("on", !!$("#gap-filter").value);
+    renderGapBadge();
     refreshMonitor();
   };
 
@@ -1072,10 +1092,269 @@
     showResult("info", "キーを削除しました。お客様画面はルールエンジンのみで回答します");
   };
 
+  // ---------- v17：楽天の問い合わせ（R-Messe）/ v18：Amazon の購入者メッセージ ----------
+  // どちらも「取得した問い合わせを表示し、担当者が回答を送る（自動では送らない）」画面。違いは cfg に書く。
+  //   楽天：RMS の API で取得・回答。Amazon：メール（IMAP で受信・SMTP で中継アドレスに返信）。
+  // 設定が無い開発環境ではデモの問い合わせ（サーバーのメモリ上）を表示する。
+  function mallInquiryTab(cfg) {
+    const p = cfg.p, el = id => $(`#${p}-${id}`), tabEl = $(`#tab-${cfg.tab}`);
+    const S = { status: null, filter: "", selected: null, seq: 0, sending: false, draftBusy: false, draftUsed: false };
+    const enc = encodeURIComponent;
+    function showError(text) {
+      el("error").hidden = !text;
+      el("error").textContent = text || "";
+    }
+    function renderStatus(st) {
+      S.status = st;
+      const n = st.counts["未対応"] || 0;
+      $(`#tab-${cfg.tab}-n`).hidden = !n;
+      $(`#tab-${cfg.tab}-n`).textContent = n;
+      el("n-未対応").textContent = st.counts["未対応"] ? `(${st.counts["未対応"]})` : "";
+      el("n-対応中").textContent = st.counts["対応中"] ? `(${st.counts["対応中"]})` : "";
+      el("mode").textContent = cfg.modes[st.mode] || st.mode;
+      el("mode").className = "badge " + (st.mode === "demo" ? "orange" : st.mode === "off" ? "red" : "blue");
+      el("sync-meta").textContent = st.last_sync ? `最終取得 ${fmt(st.last_sync)}` : "まだ取得していません";
+      el("note").textContent = cfg.note(st);
+      el("sync").disabled = st.mode === "off";
+      showError(st.last_error ? `前回の取得に失敗しました（${fmt(st.last_error.at)}）：${st.last_error.message}` : "");
+    }
+    async function loadStatus() {
+      try { renderStatus(await api("GET", `${cfg.api}/status`)); } catch (e) { /* 起動時の件数表示だけなので無視 */ }
+    }
+    async function sync(quiet) {
+      el("sync").disabled = true;
+      try {
+        const r = await api("POST", `${cfg.api}/sync`);
+        renderStatus(r);
+        if (!quiet && r.result && !r.result.skipped) {
+          el("note").textContent = `取得しました：${r.result.fetched} 件（新着 ${r.result.new}・更新 ${r.result.updated}）`;
+        }
+      } catch (e) {
+        showError("取得に失敗しました：" + e.message);
+      } finally {
+        el("sync").disabled = !S.status || S.status.mode === "off";
+      }
+    }
+    async function load() {
+      try { renderStatus(await api("GET", `${cfg.api}/status`)); }
+      catch (e) { showError(e.message); return; }
+      // 開いたとき、前回の取得から間が空いていれば取り直す（本番では裏でも定期的に取得している）
+      const stale = !S.status.last_sync || Date.now() / 1000 - S.status.last_sync > 60;
+      if (S.status.mode !== "off" && stale) await sync(true);
+      await loadList();
+      if (S.selected) open(S.selected, true);
+    }
+    async function loadList() {
+      const seq = ++S.seq;
+      const q = el("search").value.trim();
+      let data;
+      try { data = await api("GET", `${cfg.api}/inquiries?status=${enc(S.filter)}&q=${enc(q)}`); }
+      catch (e) { el("list").innerHTML = `<li class="muted">${esc(e.message)}</li>`; return; }
+      if (seq !== S.seq) return;
+      el("list").innerHTML = data.items.length ? data.items.map(i => `
+        <li data-no="${esc(i.inquiry_no)}" class="${i.inquiry_no === S.selected ? "active" : ""}">
+          <div class="t">${cfg.listTitle(i)}</div>
+          <div class="p">${esc(i.preview || "")}</div>
+          <div class="m">
+            <span class="muted">${esc(fmt(i.reg_at))}</span>
+            <span class="badge ${i.status === "未対応" ? "red" : i.status === "対応中" ? "orange" : ""}">${esc(i.status)}</span>
+            ${cfg.awaitingBadge(i)}
+            ${cfg.listExtra(i)}
+          </div>
+        </li>`).join("")
+        : `<li class="muted">${S.status && S.status.mode === "off" ? cfg.offListText : (q || S.filter ? "一致する問い合わせはありません" : "問い合わせはありません")}</li>`;
+      el("list").querySelectorAll("li[data-no]").forEach(li => li.onclick = () => open(li.dataset.no));
+    }
+    function renderDetail(d) {
+      const i = d.inquiry;
+      el("empty").hidden = true;
+      el("detail").hidden = false;
+      el("title").textContent = cfg.detailTitle(i);
+      el("meta").innerHTML = cfg.detailMeta(i);
+      el("status").value = i.status;
+      const url = S.status && cfg.openUrl(S.status);
+      el("open").hidden = !url;
+      if (url) el("open").href = url;
+      const box = el("messages");
+      box.innerHTML = d.messages.map(m => {
+        const shop = m.sender === "shop";
+        const atts = (m.attachments || []).length ? `<div class="meta-line">添付：${m.attachments.map(esc).join("、")}（${cfg.attachWhere}で確認してください）</div>` : "";
+        return `<div class="msg ${shop ? "agent rk-shop" : "bot"}">
+          <div class="avatar">${shop ? "店舗" : "客"}</div>
+          <div class="bubble-wrap">
+            <div class="bubble">${esc(m.message) || '<span class="muted">（本文なし）</span>'}</div>
+            ${atts}
+            <div class="meta-line">${esc(fmt(m.reg_at))}${shop ? " · 店舗の回答" + (m.sent_by ? "（この画面から送信）" : "") + (m.draft_used ? " · AI の下書きを使用" : "") : " · お客様"}${cfg.msgExtra ? cfg.msgExtra(m) : ""}</div>
+          </div>
+        </div>`;
+      }).join("");
+      box.scrollTop = box.scrollHeight;
+      // AI の下書き（AI 未接続なら押せない）
+      if (!S.draftBusy) {
+        el("reply-draft").disabled = !d.llm_enabled;
+        el("reply-draft").title = d.llm_enabled
+          ? "問い合わせとやり取りから、AI が回答の大まかな下書きを作ります（送信はしません。お客様名・連絡先・注文番号は AI に送りません。AI モデルを 1 回呼び出します）"
+          : "AI モデルが未接続です（「AI モデル設定」で接続してください）";
+      }
+    }
+    async function open(no, keepInput) {
+      S.selected = no;
+      el("list").querySelectorAll("li[data-no]").forEach(li => li.classList.toggle("active", li.dataset.no === no));
+      if (!keepInput) { el("reply-text").value = ""; el("reply-note").textContent = ""; S.draftUsed = false; }
+      tabEl.classList.add("rk-show-detail");
+      try { renderDetail(await api("GET", `${cfg.api}/inquiries/${enc(no)}`)); }
+      catch (e) { showError(e.message); }
+    }
+    el("back").onclick = () => tabEl.classList.remove("rk-show-detail");
+    el("sync").onclick = async () => { await sync(false); await loadList(); if (S.selected) open(S.selected, true); };
+    let searchTimer = null;
+    el("search").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadList, 250); };
+    const filters = tabEl.querySelectorAll("[data-status-filter]");
+    filters.forEach(b => b.onclick = () => {
+      S.filter = b.dataset.statusFilter;
+      filters.forEach(x => x.classList.toggle("active", x === b));
+      loadList();
+    });
+    el("status").onchange = async () => {
+      const status = el("status").value;
+      try {
+        renderDetail(await api("POST", `${cfg.api}/inquiries/${enc(S.selected)}/status`, { status }));
+        loadStatus();
+        loadList();
+      } catch (e) {
+        showError("状態を変更できませんでした：" + e.message);
+        open(S.selected, true);           // 元の状態に戻して表示
+      }
+    };
+    // AI で回答の大まかな下書きを作る。回答欄に入れるだけで、送信は担当者が修正してから行う
+    el("reply-text").addEventListener("input", () => { if (!el("reply-text").value.trim()) S.draftUsed = false; });
+    el("reply-draft").onclick = async () => {
+      if (!S.selected || S.draftBusy) return;
+      const ta = el("reply-text");
+      if (ta.value.trim() && !confirm("入力中の回答を AI の下書きで置き換えますか？")) return;
+      const no = S.selected, btn = el("reply-draft");
+      S.draftBusy = true;
+      btn.disabled = true;
+      btn.textContent = "作成中…";
+      try {
+        const r = await api("POST", `${cfg.api}/inquiries/${enc(no)}/draft`);
+        if (no !== S.selected) return;              // 作成中に別の問い合わせを開いた
+        ta.value = r.draft;
+        S.draftUsed = true;
+        el("reply-note").textContent = "AI の大まかな下書きです。内容を修正してから送信してください。"
+          + (r.needs_check ? cfg.checkNote : "");
+        ta.focus();
+      } catch (e) { showError("下書きを作れませんでした：" + e.message); }
+      finally {
+        S.draftBusy = false;
+        btn.disabled = false;
+        btn.textContent = "AI で下書き";
+      }
+    };
+    el("reply-send").onclick = async () => {
+      const text = el("reply-text").value.trim();
+      if (!text) { el("reply-note").textContent = "回答を入力してください"; return; }
+      if (S.sending || !S.selected) return;
+      // AI の下書きの【要確認】が残っていたら知らせる（送信は止めない）
+      if (text.includes("【要確認") && !confirm("【要確認】の箇所が残っています。このまま送信しますか？")) return;
+      if (cfg.checkText && !cfg.checkText(text)) return;
+      const demo = S.status && S.status.mode === "demo";
+      if (!confirm(demo ? cfg.confirmDemo : cfg.confirmSend)) return;
+      S.sending = true;
+      el("reply-send").disabled = true;
+      el("reply-note").textContent = "送信しています…";
+      try {
+        renderDetail(await api("POST", `${cfg.api}/inquiries/${enc(S.selected)}/reply`, { text, draft_used: S.draftUsed }));
+        el("reply-text").value = "";
+        S.draftUsed = false;
+        el("reply-note").textContent = demo ? "デモデータに追加しました" : cfg.sentNote;
+        showError("");
+        loadStatus();
+        loadList();
+      } catch (e) {
+        el("reply-note").textContent = "";
+        showError("送信できませんでした（入力した回答は残っています）：" + e.message);
+      } finally {
+        S.sending = false;
+        el("reply-send").disabled = false;
+      }
+    };
+    // タブを開いている間は 1 分ごとに一覧を読み直す（取得自体はサーバーの裏で行う）
+    setInterval(() => { if (activeTab === cfg.tab && !document.hidden) { loadStatus(); loadList(); } }, 60000);
+    return { load, loadStatus };
+  }
+
+  const rakutenTab = mallInquiryTab({
+    tab: "rakuten", p: "rk", api: "/api/admin/rakuten",
+    modes: { api: "楽天 API", demo: "デモデータ", off: "未設定" },
+    note: st => st.mode === "off"
+      ? "楽天 API が設定されていません。サーバーの環境変数 RAKUTEN_SERVICE_SECRET・RAKUTEN_LICENSE_KEY・RAKUTEN_SHOP_ID を設定して再起動してください。"
+      : st.mode === "demo"
+        ? "楽天 API の認証情報が無いため、デモの問い合わせを表示しています（回答は楽天には送られません）。"
+        : `直近 ${st.sync_days} 日の問い合わせを ${st.sync_minutes} 分ごとに自動で取得します。回答は「楽天に送信」を押したときだけ送られます。`,
+    offListText: "楽天 API が設定されていません",
+    listTitle: i => `${esc(i.user_name || "お客様")}${i.category ? ` <span class="muted">· ${esc(i.category)}</span>` : ""}`,
+    awaitingBadge: i => i.awaiting ? `<span class="badge blue" title="最後の連絡がお客様から（店舗の回答待ち）">返信待ち</span>` : "",
+    listExtra: i => i.reply_count ? `<span class="muted">やり取り ${i.reply_count}</span>` : "",
+    detailTitle: i => `${i.user_name || "お客様"}${i.category ? "　" + i.category : ""}`,
+    detailMeta: i => [
+      `問い合わせ ${esc(i.inquiry_no)}`,
+      i.order_no && `注文 ${esc(i.order_no)}`,
+      i.item_name && (i.item_url ? `<a href="${esc(i.item_url)}" target="_blank" rel="noopener noreferrer">${esc(i.item_name)}</a>` : esc(i.item_name)),
+      i.user_mask_email && `<span title="楽天がマスクしたアドレス">${esc(i.user_mask_email)}</span>`,
+    ].filter(Boolean).join(" · "),
+    openUrl: st => st.rmesse_url,
+    attachWhere: "RMS",
+    checkNote: "【要確認】の箇所は楽天市場店の条件・RMS で確かめて書き換えてください。",
+    confirmDemo: "デモデータに回答を追加します（楽天には送られません）。よろしいですか？",
+    confirmSend: "この回答を楽天のお客様に送信します。送信後は取り消せません。よろしいですか？",
+    sentNote: "楽天に送信しました",
+  });
+
+  // Amazon：最後の連絡がお客様からなら、24 時間の目安までの残りを出す（20 時間を過ぎたら目立たせる）
+  function amazonDue(i) {
+    if (!i.awaiting) return "";
+    if (!i.awaiting_since) return `<span class="badge blue">返信待ち</span>`;
+    const h = (Date.now() / 1000 - i.awaiting_since) / 3600;
+    if (h >= 24) return `<span class="badge red" title="Amazon は 24 時間以内の回答を求めています">24 時間超過</span>`;
+    if (h >= 20) return `<span class="badge orange" title="Amazon は 24 時間以内の回答を求めています">残り ${Math.max(1, Math.ceil(24 - h))} 時間</span>`;
+    return `<span class="badge blue" title="最後の連絡がお客様から（店舗の回答待ち）">返信待ち</span>`;
+  }
+  const amazonTab = mallInquiryTab({
+    tab: "amazon", p: "az", api: "/api/admin/amazon",
+    modes: { mail: "メール受信", demo: "デモデータ", off: "未設定" },
+    note: st => st.mode === "off"
+      ? `Amazon のメール受信が設定されていません。サーバーの環境変数 ${(st.missing || []).join("・")} を設定して再起動してください。`
+      : st.mode === "demo"
+        ? "メール受信（IMAP）・送信（SMTP）が設定されていないため、デモのメッセージを表示しています（回答は送られません）。"
+        : `直近 ${st.sync_days} 日の Amazon の購入者メッセージを ${st.sync_minutes} 分ごとにメールから取得します。回答は「Amazon に送信」を押したときだけ送られます。`,
+    offListText: "Amazon のメール受信が設定されていません",
+    listTitle: i => `${esc(i.buyer_name || "購入者")}${i.subject ? ` <span class="muted">· ${esc(i.subject)}</span>` : ""}`,
+    awaitingBadge: amazonDue,
+    listExtra: i => i.message_count > 1 ? `<span class="muted">やり取り ${i.message_count - 1}</span>` : "",
+    detailTitle: i => `${i.buyer_name || "購入者"}${i.subject ? "　" + i.subject : ""}`,
+    detailMeta: i => [
+      `問い合わせ ${esc(i.inquiry_no)}`,
+      i.order_no && `注文 ${esc(i.order_no)}`,
+    ].filter(Boolean).join(" · "),
+    openUrl: st => st.seller_central_url,
+    attachWhere: "セラーセントラル",
+    msgExtra: m => m.parsed === 0 ? ` · <span title="メッセージ部分を切り出せなかったため、メールの本文全体を表示しています">メール全文</span>` : "",
+    checkNote: "【要確認】の箇所は Amazon での条件・セラーセントラルで確かめて書き換えてください。",
+    // Amazon のルール：外部へのリンク・連絡先の案内は禁止。気づけるように確認する（送信は止めない）
+    checkText: t => !/https?:\/\/|www\.|[\w.+-]+@[\w-]+\.[\w.-]+|0\d{1,4}-\d{1,4}-\d{3,4}/i.test(t)
+      || confirm("回答に URL・メールアドレス・電話番号のようなものがあります。Amazon のルールでは購入者を Amazon の外へ案内できません。このまま送信しますか？"),
+    confirmDemo: "デモデータに回答を追加します（Amazon には送られません）。よろしいですか？",
+    confirmSend: "この回答をメールで Amazon に送り、購入者に届けます。送信後は取り消せません。よろしいですか？",
+    sentNote: "Amazon に送信しました（セラーセントラルのメッセージにも残ります）",
+  });
+
   // ---------- 起動 ----------
   if (history.state && history.state.adminView) history.replaceState(null, "");   // 再読み込み時は一覧から
   loadSettings().then(() => { result.hidden = true; });
   loadCategories().then(refreshMonitor);
+  rakutenTab.loadStatus();     // v17：タブの未対応の件数
+  amazonTab.loadStatus();      // v18
   // v13：通知メールのリンク（/admin?session=会話 ID）から開いたら、その会話を表示する
   const linked = new URLSearchParams(location.search).get("session") || "";
   if (/^[\w-]{1,80}$/.test(linked)) {

@@ -117,6 +117,20 @@
 | GET | `/api/admin/notify` | 有人対応のメール通知の設定（SMTP の設定有無・送信元・オン／オフ・通知先・出どころ db / env・最近の送信 10 件）。パスワードは返さない |
 | PUT | `/api/admin/notify` | `{"enabled": true, "recipients": ["a@example.com"]}` を保存（最大 10 件。形式チェック・重複除去）。通知先が変わったら変更前の通知先にもお知らせを送る |
 | POST | `/api/admin/notify/test` | テストメールをすぐ送る。`{"recipients": [...]}`（省略すると保存済みの通知先）。1 分 5 回まで |
+| GET | `/api/admin/rakuten/status` | 楽天の問い合わせ（v17）の状態。`mode`（`api`＝楽天 API / `demo`＝デモデータ / `off`＝未設定）・`last_sync`・`last_error`・`counts`（状態ごとの件数）・`sync_minutes`・`sync_days`・`rmesse_url` |
+| POST | `/api/admin/rakuten/sync` | 直近 `RAKUTEN_SYNC_DAYS` 日の問い合わせを今すぐ取得（同じ問い合わせ・返信は重複させない）。応答の `result`：`fetched`・`new`・`updated`。楽天 API の失敗は `502`、未設定は `400`。1 分 12 回まで |
+| GET | `/api/admin/rakuten/inquiries` | 一覧。`?status=未対応\|対応中\|完了`、`?q=`（本文・返信・注文番号・お客様名・問い合わせ番号）、`?limit=`（最大 500）・`?offset=`。完了は最後、ほかは最後の動きが新しい順。`awaiting`＝最後の連絡がお客様から |
+| GET | `/api/admin/rakuten/inquiries/{番号}` | 詳細（`inquiry` と、問い合わせ本文を先頭にしたやり取り `messages`、`llm_enabled`）。未読なら楽天側を既読にする（失敗しても表示する） |
+| POST | `/api/admin/rakuten/inquiries/{番号}/reply` | 担当者の回答を楽天に送る。`{"text": "…", "draft_used": false}`（1〜5,000 文字。`draft_used`＝AI の下書きを使ったか、記録だけ）。楽天が受け付けてから保存し、未対応なら対応中にする。失敗は `502`（何も保存しない）。1 分 30 回まで |
+| POST | `/api/admin/rakuten/inquiries/{番号}/draft` | 回答の大まかな下書きを AI で作る（v17.1）。保存・送信はしない。`{"draft", "forced", "needs_check"}`（意味は v16 の下書きと同じ）。お客様名・アドレス・注文番号・問い合わせ番号は AI に送らず、本文中のメール・電話・郵便番号・お客様名は伏せる。書き出しの「〇〇様」はお客様名に置き換える。1 日の AI 上限に数える。IP ごと 1 分 10 回。AI 未接続は `400` |
+| POST | `/api/admin/rakuten/inquiries/{番号}/status` | `{"status": "未対応\|対応中\|完了"}`。完了にする・完了から戻すときは楽天側も変える（失敗は `502`、変更しない） |
+| GET | `/api/admin/amazon/status` | Amazon の問い合わせ（v18）の状態。`mode`（`mail`＝メール受信 / `demo`＝デモデータ / `off`＝未設定）・`missing`（足りない環境変数）・`last_sync`・`last_error`・`counts`・`sync_minutes`・`sync_days`・`seller_central_url`・`reply_due_hours` |
+| POST | `/api/admin/amazon/sync` | メールボックスから直近 `AMAZON_SYNC_DAYS` 日の購入者メッセージを今すぐ取得（Message-ID で重複させない。同じ中継アドレス・注文番号のメールは 1 件の問い合わせにまとめる）。応答の `result`：`fetched`・`new`・`updated`・`same`・`ignored`（Amazon の購入者メッセージ以外）。失敗は `502`、未設定は `400`。1 分 12 回まで |
+| GET | `/api/admin/amazon/inquiries` | 一覧。`?status=`・`?q=`（本文・件名・注文番号・購入者名・問い合わせ番号）・`?limit=`・`?offset=`。`awaiting`＝最後の連絡がお客様から、`awaiting_since`＝その時刻（24 時間の目安の表示用） |
+| GET | `/api/admin/amazon/inquiries/{AMZ-番号}` | 詳細（`inquiry`・`messages`・`llm_enabled`）。`messages[].parsed = 0` はメッセージ部分を切り出せずメール本文全体を入れたもの |
+| POST | `/api/admin/amazon/inquiries/{AMZ-番号}/reply` | 担当者の回答を、購入者の中継アドレスへメールで送る（件名 `Re: …`、`In-Reply-To` / `References` 付き）。`{"text", "draft_used"}`。送れてから保存し、未対応なら対応中にする。失敗は `502`（何も保存しない）。宛先が中継アドレスでなければ `400`。1 分 30 回まで |
+| POST | `/api/admin/amazon/inquiries/{AMZ-番号}/draft` | 回答の大まかな下書きを AI で作る（v18）。楽天の下書きと同じ扱いで、規則は Amazon のルール（外部への案内・宣伝・レビュー依頼の禁止）。購入者名・中継アドレス・注文番号・問い合わせ番号は AI に送らない。用途 `amazon_draft` |
+| POST | `/api/admin/amazon/inquiries/{AMZ-番号}/status` | `{"status": "未対応\|対応中\|完了"}`。本システムだけの状態（Amazon 側には反映しない） |
 | GET | `/api/admin/llm-usage?days=30` | AI のトークン使用量と推定費用（米ドル）。`today`・`month`（合計・回答 1 件あたり・キャッシュ利用率）、`daily`（直近 `days` 日、1〜90）、`by_model`・`by_purpose`、`current_model`・`current_model_priced` |
 | GET | `/api/admin/knowledge` | ナレッジベース全体（FAQ・商品・店舗情報）。取得分と手動登録を合わせた結果で、FAQ ごとに `source`（manual / crawl）、取得分には `key`、手動分には `manual_id` が付く。`manual` に追加・上書き・非表示の件数 |
 | GET | `/api/admin/knowledge/manual` | 手動登録の一覧。上書き・非表示の対象が取得分に見つからない行は `missing: true` |
@@ -124,7 +138,7 @@
 | PATCH | `/api/admin/knowledge/manual/{id}` | 手動登録の変更（`category`・`q`・`a`・`enabled`。上書きは質問文、非表示は `enabled` 以外を変更しない）。POST・PATCH とも `source_message_ids`（bot メッセージ ID の配列）を渡すと、その改善候補を「対応済み」にする（v11）。一覧（GET）の各行に `sources`（もとになった質問の件数と最新 5 件） |
 | DELETE | `/api/admin/knowledge/manual/{id}` | 手動登録の削除（上書き・非表示を削除すると公式サイトの FAQ に戻る） |
 | POST | `/api/admin/knowledge/crawl` | 公式サイトからナレッジベースを再取得（約 1 分）。取得件数が 0 件・前回の半分未満の場合は `500` を返し、既存のナレッジベースは変更しない |
-| GET | `/api/admin/sessions` | 会話一覧。`?q=` でメッセージ内容を検索、`?category=` で分類の絞り込み、`?feedback=` で改善候補の絞り込み（`bad`：👎 の回答を含む（対応済みも含む）／`bad_open`：未対応の 👎／`unanswered_open`：未対応の答えられなかった質問／`gaps_open`：そのどちらか）、`?limit=`（最大 500）・`?offset=`。各会話に `fb_bad`（👎 の数）・`gaps_open`（未対応の改善候補の数）が付く。`/api/admin/stats` の `stats` に `feedback_bad`（👎 の総数）・`feedback_bad_open`・`gaps_open` |
+| GET | `/api/admin/sessions` | 会話一覧。`?q=` でメッセージ内容を検索、`?category=` で分類の絞り込み、`?feedback=` で改善候補の絞り込み（`bad`：👎 の回答を含む（対応済みも含む）／`bad_open`：未対応の 👎／`unanswered_open`：未対応の答えられなかった質問／`gaps_open`：そのどちらか）、`?limit=`（最大 500）・`?offset=`。各会話に `fb_bad`（👎 の数）・`gaps_open`（未対応の改善候補の数）が付く。`/api/admin/stats` の `stats` に `feedback_bad`（👎 の総数）・`feedback_bad_open`・`unanswered_open`（未対応の答えられなかった質問）・`gaps_open`（両方に当たる回答は 1 件と数える） |
 | GET | `/api/admin/kb-gaps` | 改善候補（v11）。`?status=open\|all`・`?kind=all\|bad\|unanswered`・`?days=30`（0 は全期間）・`?group=similar\|text\|faq\|ai`。まとまりごとに代表の質問・ほかの言い方・件数（`bad`・`unanswered`）・最終日時・`message_ids`・対応状況の内訳・近い FAQ（`near_faq`）を件数順で返す |
 | POST | `/api/admin/kb-gaps/topics` | AI で改善候補の質問を内容ごとに分類し、見出しを保存する（`group=ai` で使う）。`{status, kind, days}`。最大 150 文を 1 回で送る（メールアドレスは伏せる）。1 日の AI 上限に数える。AI 未接続は `400`、出力を読めなければ `502` |
 | DELETE | `/api/admin/kb-gaps/topics` | AI 分類の結果を消す |

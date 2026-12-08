@@ -146,14 +146,20 @@ def env_recipients() -> list[str]:
 
 # ---------- 送信 ----------
 
-def send_mail(recipients: list[str], subject: str, body: str) -> None:
-    """1 通送る。失敗は例外（テストではこの関数を差し替える）。"""
+def send_mail(recipients: list[str], subject: str, body: str, *, sender: str = "",
+              headers: Optional[dict] = None) -> str:
+    """1 通送る。戻り値は Message-ID。失敗は例外（テストではこの関数を差し替える）。
+    sender：差出人（空 = NOTIFY_EMAIL_FROM）。headers：In-Reply-To など追加のヘッダー（v18：Amazon への返信）。"""
+    sender = sender or NOTIFY_EMAIL_FROM
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = NOTIFY_EMAIL_FROM
+    msg["From"] = sender
     msg["To"] = ", ".join(recipients)
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=NOTIFY_EMAIL_FROM.rsplit("@", 1)[-1] or None)
+    msg["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1] or None)
+    for k, v in (headers or {}).items():
+        if v:
+            msg[k] = v
     msg.set_content(body)
     ctx = ssl.create_default_context()
     if SMTP_PORT == 465:
@@ -166,6 +172,7 @@ def send_mail(recipients: list[str], subject: str, body: str) -> None:
         if SMTP_USER:
             s.login(SMTP_USER, SMTP_PASSWORD)
         s.send_message(msg)
+    return msg["Message-ID"]
 
 
 def describe_error(e: BaseException) -> str:

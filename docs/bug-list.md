@@ -138,6 +138,11 @@
   - 现象：同一会话提交了 2 次询问 → 第 2 张工单之后的回答，第 1 张也算进去（回复数・最后回复时间都不对）
   - 修复：只数到同一会话下一张工单创建之前（`_TICKET_REPLY`）
   - 测试：`test_api.py::test_ticket_replies_not_double_counted`（换回旧条件会失败）→ **通过**
+- [x] **B21 监视画面：选「👎 あり（未対応）」时，旁边显示「未対応 2」，列表却是空的**
+  - 位置：`js/admin.js` 的改善候補角标（`#gap-open-n`）始终显示 👎 和「答不了的问题」的合计，不跟着筛选条件变
+  - 现象：2026-12-08 实际数据中，2 件都是「答不了的问题」、👎 是 0 件 → 看起来像筛选坏了（数据和筛选本身没有错）
+  - 修复：`/api/admin/stats` 增加 `unanswered_open`；角标按所选条件显示（👎 未対応 / 👎 总数 / 答えられず 未対応 / 合计），鼠标悬停显示各种类的件数
+  - 测试：`test_sessions_gap_filters_and_stats` 加 `unanswered_open` 的断言 → **通过**；浏览器里切换 5 个选项，角标依次为「未対応 2」「未対応 2」「👎 未対応 0」「👎 2」「答えられず 未対応 2」→ **通过**
 
 删掉的冗余代码：`css/style.css` 的 `.avatar.big`（没有地方用）；brand 的 `workHours` / `email`（`main._brand_from_kb`・`engine._DEFAULT_BRAND`，没有地方读）；分类关键词里重复的「商品」；同义词里映射到自己的 `"介護": "介護"`。
 文档：`notify.py` 的说明里 Google Workspace 设置的位置改为 `mail-notification.md`；`architecture.md` 里「客户画面每 30 秒确认」改为当前的可变间隔。

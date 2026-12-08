@@ -25,7 +25,8 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-0123456789")
 os.environ["ANTHROPIC_API_KEY"] = ""          # AI は無効 → ルール経路のみ
 os.environ["APP_ENV"] = "development"
 # 開発者の backend/.env に SMTP が設定されていても、テストでは本物のメールを送らない（.env は既存の環境変数を上書きしない）
-for _k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "NOTIFY_EMAIL_FROM", "NOTIFY_EMAIL_TO", "PUBLIC_BASE_URL", "LLM_PRICES_JSON"):
+for _k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "NOTIFY_EMAIL_FROM", "NOTIFY_EMAIL_TO", "PUBLIC_BASE_URL", "LLM_PRICES_JSON",
+           "RAKUTEN_SERVICE_SECRET", "RAKUTEN_LICENSE_KEY", "RAKUTEN_SHOP_ID", "RAKUTEN_RMESSE_URL"):
     os.environ[_k] = ""
 
 import main  # noqa: E402
@@ -1105,6 +1106,7 @@ def test_sessions_gap_filters_and_stats(client):
     assert (items[ids["s1"]]["gaps_open"], items[ids["s2"]]["gaps_open"]) == (2, 1)
     st = client.get("/api/admin/stats").json()["stats"]
     assert (st["gaps_open"], st["feedback_bad_open"]) == (4, 1)
+    assert st["unanswered_open"] == 3
     client.post("/api/admin/messages/review", json={"ids": [ids["d"]], "status": "resolved"})
     assert get("bad_open") == set()
     assert get("bad") == {ids["s1"]}                         # 「👎 すべて」は対応済みも含む

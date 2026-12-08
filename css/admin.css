@@ -18,7 +18,7 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 
 /* リアルタイム監視：会話一覧 | 会話ログ | 分析 */
 .monitor-grid { flex: 1; display: grid; grid-template-columns: 280px minmax(0, 1fr) 300px; gap: 12px; min-height: 0; }
-/* 「分析を隠す」：分析パネルを畳んで会話ログを広く（PC のみ。状態は localStorage） */
+/* 「回答欄を広げる」：分析パネルを畳んで会話ログを広く（PC のみ。状態は localStorage） */
 @media (min-width: 861px) {
   body.wide-detail .monitor-grid { grid-template-columns: 280px minmax(0, 1fr); }
   body.wide-detail .analysis { display: none; }
@@ -164,7 +164,7 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
   /* 画面の高さ：ヘッダー・タブは固定し、各タブの中身だけをスクロール */
   body.admin { height: 100vh; height: 100dvh; overflow: hidden; }
   .tab-body { overflow-y: auto; padding-left: 12px; padding-right: 12px; }
-  .tab-body:not(#tab-monitor) > * { flex-shrink: 0; }   /* スクロール内で縮まないように */
+  .tab-body:not(#tab-monitor):not(#tab-rakuten):not(#tab-amazon) > * { flex-shrink: 0; }   /* スクロール内で縮まないように */
 
   /* タブ：折り返さず横スクロール */
   .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-left: 12px; padding-right: 12px; flex: none; }
@@ -329,3 +329,41 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 .ticket-body { white-space: pre-wrap; word-break: break-word; }
 /* v16：AI で下書き */
 .reply-buttons { display: flex; gap: 8px; flex: none; }
+
+/* ---------- v17：楽天問い合わせ / v18：Amazon 問い合わせ（共通。rk- のクラスを両方で使う） ---------- */
+.rk-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none; }
+.rk-head-text { min-width: 0; }
+#rk-error, #az-error { flex: none; }
+.rk-grid { flex: 1; display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 12px; min-height: 0; }
+.rk-filters { margin-bottom: 4px; flex-wrap: wrap; }
+.rk-filters .filter { padding: 3px 10px; }
+.rk-list .p { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 2px 0; }
+.rk-detail { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.rk-detail[hidden] { display: none; }
+.rk-messages { padding: 12px 4px; }
+.rk-messages .msg { max-width: 88%; }
+.rk-messages .bubble { white-space: pre-wrap; }
+.msg.rk-shop { align-self: flex-end; flex-direction: row-reverse; }
+.msg.rk-shop .bubble-wrap { align-items: flex-end; }
+.rk-info { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); padding: 8px 0 0; }
+.rk-info b { color: var(--text); font-weight: 600; }
+.rk-info a { color: var(--primary); }
+.rk-open { font-size: 12.5px; color: var(--primary); align-self: center; white-space: nowrap; }
+.rk-detail-block .detail-head-buttons { align-items: center; }
+@media (max-width: 1200px) and (min-width: 861px) {
+  .rk-grid { grid-template-columns: 280px minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  #tab-rakuten, #tab-amazon { overflow: hidden; padding-bottom: 12px; }
+  .rk-head { flex-wrap: wrap; }
+  .rk-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .rk-detail-block { display: none; }
+  .rk-show-detail .list-block { display: none; }
+  .rk-show-detail .rk-detail-block { display: flex; }
+  .rk-show-detail .rk-head, .rk-show-detail .test-result { display: none; }
+  .rk-messages .msg { max-width: 100%; }
+  /* 見出しが狭くならないよう、状態・「セラーセントラルで開く」は次の行へ */
+  .rk-detail-block .detail-head { flex-wrap: wrap; }
+  .rk-detail-block .detail-head-text { flex: 1 1 calc(100% - 90px); min-width: 0; }
+  .rk-detail-block .detail-head-buttons { width: 100%; justify-content: flex-end; gap: 12px; }
+}

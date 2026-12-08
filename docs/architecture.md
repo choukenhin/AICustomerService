@@ -17,6 +17,8 @@
 │  ├ agent.py     Claude 呼び出し（ナレッジ回答）  │
 │  ├ llm_usage.py AI のトークン数・推定費用の記録  │
 │  ├ notify.py    有人対応の管理者メール通知       │
+│  ├ rakuten.py   楽天の問い合わせの取得・回答（v17）│
+│  ├ amazon.py    Amazon のメッセージ（メール）（v18）│
 │  ├ 会話ログ・チケット・注文 → SQLite（app.db）   │
 │  └ ナレッジベース → knowledge.json ＋ 手動登録   │
 └──────┬──────────────────────┬──────────────┘
@@ -104,11 +106,16 @@ backend/crawler.py ← https://iimono.co.jp/
 | `products` | `sku`、`name`、`price`、`url`、`active` | 商品マスタ（注文明細の参照と管理画面の表示用。チャットの商品案内は引き続きナレッジベース） |
 | `llm_usage` | `created_at`、`day`、`purpose`（answer / test / classify）、`model`、`input_tokens`、`output_tokens`、`cache_write`、`cache_read`、`cost_usd`、`estimated`、`session_id` | AI 呼び出し 1 回ごとのトークン数と推定費用（v12）。費用は記録時点の単価で計算。会話の本文は含まない |
 | `notifications` | `kind`（handover / recipients_changed / reply_notice＝お客様への回答のお知らせ、v15）、`session_id`、`ticket_id`、`recipients`（JSON）、`subject`、`body`、`status`（pending / sent / failed）、`attempts`、`next_try`、`last_error` | 管理者へのメール通知の送信待ち・送信履歴（v13）。本文は理由・受付番号・管理画面へのリンクだけ |
+| `rakuten_inquiries` | `inquiry_no`（楽天の問い合わせ番号）、`user_name`、`user_mask_email`（楽天がマスクしたアドレス）、`order_no`、`item_name`、`category`、`message`、`reg_at`、`remote_completed`、`read_by_merchant`、`status`（未対応 / 対応中 / 完了）、`updated_at` | 楽天の問い合わせの写し（v17）。完了は楽天と同期、未対応 / 対応中は本システムだけ |
+| `rakuten_replies` | `inquiry_no`、`remote_id`（楽天の返信 ID）、`sender`（customer / shop）、`message`、`reg_at`、`sent_by`（この画面から送った担当者）、`draft_used`（AI の下書きを使ったか、v17.1） | 問い合わせのやり取り（v17） |
+| `amazon_inquiries` | `inquiry_no`（`AMZ-` 連番）、`relay_addr`（購入者ごとの Amazon の中継アドレス＝返信先）、`buyer_name`、`order_no`、`subject`、`status`（未対応 / 対応中 / 完了。本システムだけ）、`reg_at`、`updated_at` | Amazon の購入者メッセージの写し（v18）。同じ中継アドレス・注文番号のメールを 1 件にまとめる |
+| `amazon_messages` | `inquiry_no`、`message_id`（メールの Message-ID、重複防止）、`sender`（customer / shop）、`subject`、`message`、`parsed`、`attachments`（ファイル名だけ）、`reg_at`、`sent_by`、`draft_used` | Amazon のやり取り（v18） |
 | `kb_manual` | `kind`（add / override / hide）、`target_key`（取得 FAQ の質問文ハッシュ）、`target_q`、`category`、`q`、`a`、`enabled` | ナレッジの手動登録（v9）。knowledge.json とは別に保存し、読み込み時に合わせる。変更のたびに `settings.kb_version` を +1 |
 
 - 会話を削除すると、そのメッセージとチケットも削除されます
 - 保存期間（既定 90 日）を過ぎた会話は自動で削除されます。メッセージの無い会話（画面を開いただけ等）は作成から 1 日で削除されます
 - AI の使用量の記録（`llm_usage`）は 400 日、メール通知の記録（`notifications`）は 90 日で削除されます（会話の保存期間とは別）。お客様へのお知らせの記録は 14 日で削除します（v15）
+- 楽天の問い合わせの写し（v17）・Amazon のメッセージの写し（v18）は、最後の動きから保存期間（既定 90 日）を過ぎたら削除します（楽天・メールボックス・セラーセントラルの原本はそのまま）
 - 完了にしてから 14 日たったチケットのメールアドレスは消します。期限切れのお知らせリンクも消します（v15）
 - 起動時に、旧バージョンのデータ（中国語のステータス値など）を日本語に変換します
 - 注文データは会話の保存期間の対象外です（自動削除されません）。注文テーブルは起動時に自動作成され、開発環境では注文が 1 件も無いときだけデモ用の注文（100001〜100004）を投入します（`SEED_DEMO_ORDERS`）
