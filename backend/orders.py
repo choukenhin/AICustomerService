@@ -13,7 +13,7 @@
 表示用 dict（OrderRepo.get の戻り値）：
   order_no, email, status, amount（合計・円）, product（商品名の要約）,
   items [{name, qty, unit_price}], logistics（「配送会社 追跡番号」／未発送は "-"）,
-  track（["11/20 ご注文受付", ...] 古い順）
+  track（["11/20 ご注文受付", ...] 古い順）, ordered_at（注文日時・UNIX 秒、無ければ None）, ordered（"11/20"）
 """
 
 from __future__ import annotations
@@ -172,6 +172,7 @@ def build_view(order: dict, items: Iterable[dict], events: Iterable[dict]) -> di
     else:
         product = f"{items[0]['name']} 他 {len(items) - 1} 点"
     logistics = " ".join(x for x in (order.get("carrier") or "", order.get("tracking_no") or "") if x) or "-"
+    ordered_at = to_ts(order["ordered_at"]) if order.get("ordered_at") not in (None, "") else None
     return {
         "order_no": order["order_no"],
         "email": normalize_email(order["email"]),
@@ -181,6 +182,9 @@ def build_view(order: dict, items: Iterable[dict], events: Iterable[dict]) -> di
         "items": items,
         "logistics": logistics,
         "track": [f"{_md(e['at'])} {e['text']}" for e in events],
+        # v19：会員の「最近のご注文」一覧で使う
+        "ordered_at": ordered_at,
+        "ordered": _md(ordered_at) if ordered_at else "",
     }
 
 

@@ -216,6 +216,7 @@
         <div class="m muted">
           ${fmt(s.updated_at)}
           ${catBadge(s.category)}
+          ${s.member_id ? `<span class="badge green" title="EC サイトにログイン中の会員（${esc(s.member_id)}）">会員</span>` : ""}
           <span class="badge">${s.message_count} 件</span>
           ${s.llm_count ? `<span class="badge blue">AI ${s.llm_count}</span>` : ""}
           ${s.fb_bad ? `<span class="badge red" title="お客様が「役に立たなかった」と評価した回答の数">👎 ${s.fb_bad}</span>` : ""}
@@ -266,7 +267,8 @@
     $("#detail-empty").hidden = true;
     $("#detail").hidden = false;
     $("#d-title").textContent = s.title || "（タイトルなし）";
-    $("#d-meta").textContent = `会話 ${s.id} · 開始 ${fmt(s.created_at)} · ${s.status}` + (s.category ? ` · 分類：${s.category}` : "");
+    $("#d-meta").textContent = `会話 ${s.id} · 開始 ${fmt(s.created_at)} · ${s.status}` + (s.category ? ` · 分類：${s.category}` : "")
+      + (s.member_id ? ` · 会員：${s.member_label || ""}（${s.member_id}）` : " · ゲスト");   // v19
 
     const box = $("#d-messages");
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;

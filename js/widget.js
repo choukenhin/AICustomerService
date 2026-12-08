@@ -6,10 +6,14 @@
 // 任意の属性：
 //   data-teaser="…"      ボタン横の吹き出しの文言（"off" で表示しない）
 //   data-position="left" 左下に置く
+//   data-member-token-url="/chat/token"  v19：EC サイトの会員トークンの発行 URL（EC サイトと同じドメイン）。
+//                        ログイン中の会員はメールアドレスの入力なしで注文照会でき、ようこそメッセージに呼び名が出る。
+//                        指定しなければ全員を非会員（ゲスト）として扱う（docs/member-requirements.md）
 //
 // 仕組み：ボタンを押すと、チャット画面（/?embed=1）を iframe で開く。会話の処理・表示はすべて iframe の中
 // （チャットのドメイン）で行うため、EC サイトの CSS・スクリプトとは干渉せず、EC サイトから会話内容も読めない。
-// iframe との連絡は postMessage（閉じる・新着の通知、開いたことの通知、v15：担当者に問い合わせ中かどうか）だけ。
+// iframe との連絡は postMessage（閉じる・新着の通知、開いたことの通知、v15：担当者に問い合わせ中かどうか、
+// v19：会員トークン）だけ。
 // スタイルは要素の style プロパティで設定する（EC サイトの CSP が <style> やインライン style 属性を禁じていても動く）。
 // 埋め込みを許すサイトは、チャット側の環境変数 EMBED_ALLOWED_ORIGINS で指定する。
 // ============================================================
@@ -26,6 +30,7 @@
   const TEASER = teaserAttr === "off" ? "" :
     (teaserAttr || "ご不明な点は AI チャットでお気軽にどうぞ。24 時間すぐにお答えします。");
   const LEFT = script.getAttribute("data-position") === "left";
+  const MEMBER_TOKEN_URL = script.getAttribute("data-member-token-url") || "";
   const PRIMARY = "#2563eb";
   const Z = "2147483000";
   const mobileMQ = window.matchMedia("(max-width: 600px)");
@@ -192,7 +197,28 @@
     else if (type === "ais:bot" && !open) { unread++; renderBadge(); }
     else if (type === "ais:waiting") waiting.set(Number(e.data.until) || 0);   // v15
     else if (type === "ais:done") waiting.set(0);
+    else if (type === "ais:member-request") sendMemberToken();   // v19
   });
+
+  // ---------- v19：会員トークン ----------
+  // チャット画面が会話を作る・開き直すたびに求めてくる。EC サイトのトークン発行 URL（同じドメインなので
+  // ログインの Cookie が付く）から受け取り、チャットのドメインだけに渡す。トークンは 1 回しか使えない。
+  async function sendMemberToken() {
+    let token = null;
+    if (MEMBER_TOKEN_URL) {
+      try {
+        const res = await fetch(MEMBER_TOKEN_URL, {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          headers: { "X-Requested-With": "XMLHttpRequest" },
+        });
+        const data = res.ok ? await res.json() : null;
+        if (data && data.member && typeof data.token === "string") token = data.token;
+      } catch (e) { /* 取れなければゲストとして扱う */ }
+    }
+    if (frame && frame.contentWindow) {
+      frame.contentWindow.postMessage({ type: "ais:member", supported: !!MEMBER_TOKEN_URL, token }, BASE);
+    }
+  }
   document.addEventListener("keydown", e => { if (e.key === "Escape" && open) setOpen(false); });
   // bug B12：iOS 13 以前の Safari は MediaQueryList.addEventListener が無い（あると例外でウィジェット全体が止まる）
   if (mobileMQ.addEventListener) mobileMQ.addEventListener("change", layout);

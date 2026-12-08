@@ -98,6 +98,7 @@ body.front .chat { width: 100%; max-width: 760px; flex: 1; }
 .card { margin-top: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 13px; }
 .card-title { font-weight: 600; margin-bottom: 4px; }
 .tag { background: var(--primary-soft); color: var(--primary); padding: 1px 8px; border-radius: 6px; font-size: 12px; }
+.card .order-row + .order-row { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }   /* v19：会員の「最近のご注文」 */
 .card a, .bubble a { color: var(--primary); }
 .msg.user .bubble a { color: #fff; }
 .price { color: var(--red); font-size: 15px; }

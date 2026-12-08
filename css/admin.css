@@ -44,6 +44,7 @@ a.primary-link { background: var(--primary); border-color: var(--primary); color
 .badge { font-size: 11px; padding: 0 6px; border-radius: 5px; background: var(--bg); color: var(--muted); }
 .badge.orange { color: var(--orange); background: color-mix(in srgb, var(--orange) 12%, transparent); }
 .badge.blue { color: var(--primary); background: var(--primary-soft); }
+.badge.green { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }   /* v19：会員 */
 /* 分類（docs/classification-requirements.md） */
 .cat-filter {
   flex: 1; font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);

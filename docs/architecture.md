@@ -19,6 +19,7 @@
 │  ├ notify.py    有人対応の管理者メール通知       │
 │  ├ rakuten.py   楽天の問い合わせの取得・回答（v17）│
 │  ├ amazon.py    Amazon のメッセージ（メール）（v18）│
+│  ├ ecshop.py    EC サイトの会員トークン・会員の注文（v19）│
 │  ├ 会話ログ・チケット・注文 → SQLite（app.db）   │
 │  └ ナレッジベース → knowledge.json ＋ 手動登録   │
 └──────┬──────────────────────┬──────────────┘
@@ -95,7 +96,7 @@ backend/crawler.py ← https://iimono.co.jp/
 
 | テーブル | 主な列 | 内容 |
 |---|---|---|
-| `sessions` | `id`、`status`、`title`、`created_at`、`updated_at`、`pending`（JSON・継続状態）、`verified`（JSON・本人確認済み注文）、`order_fails`（JSON・注文照会の失敗回数、v14） | 会話。ID は推測されにくいランダム値 |
+| `sessions` | `id`、`status`、`title`、`created_at`、`updated_at`、`pending`（JSON・継続状態）、`verified`（JSON・本人確認済み注文）、`order_fails`（JSON・注文照会の失敗回数、v14）、`member_id` / `member_label` / `member_at`（EC サイトの会員・呼び名・最後の確認日時、v19） | 会話。ID は推測されにくいランダム値 |
 | `messages` | `session_id`、`role`（user / bot / agent＝担当者の回答、v15）、`content`、`intent`、`sentiment`、`source`（rule / faq / llm）、`meta`（JSON） | メッセージ。`meta` に信頼度・分類・入力待ち項目・処理フロー・解決/評価・改善候補の対応状況（`review`）などを保存。集計用に `m_solved` / `m_feedback` / `m_category` / `m_review` の仮想生成列＋索引を持つ |
 | `tickets` | `id`、`session_id`、`reason`（有人対応 / 返金申請 / 返品・クレーム / 健康相談 / 注文照会 / AI 回答不可）、`detail`（きっかけの質問）、`body`（ご相談内容）、`email`（任意・お知らせ用）、`lang`、`message_id`、`status`（未対応 / 対応中 / 完了） | お問い合わせ（v15：フォームの送信で作る。`body` が NULL なのは v14 以前の記録） |
 | `resume_tokens` | `token_hash`、`session_id`、`expires_at` | お知らせメールのリンク（v15）。トークンはハッシュだけ保存 |
@@ -110,6 +111,7 @@ backend/crawler.py ← https://iimono.co.jp/
 | `rakuten_replies` | `inquiry_no`、`remote_id`（楽天の返信 ID）、`sender`（customer / shop）、`message`、`reg_at`、`sent_by`（この画面から送った担当者）、`draft_used`（AI の下書きを使ったか、v17.1） | 問い合わせのやり取り（v17） |
 | `amazon_inquiries` | `inquiry_no`（`AMZ-` 連番）、`relay_addr`（購入者ごとの Amazon の中継アドレス＝返信先）、`buyer_name`、`order_no`、`subject`、`status`（未対応 / 対応中 / 完了。本システムだけ）、`reg_at`、`updated_at` | Amazon の購入者メッセージの写し（v18）。同じ中継アドレス・注文番号のメールを 1 件にまとめる |
 | `amazon_messages` | `inquiry_no`、`message_id`（メールの Message-ID、重複防止）、`sender`（customer / shop）、`subject`、`message`、`parsed`、`attachments`（ファイル名だけ）、`reg_at`、`sent_by`、`draft_used` | Amazon のやり取り（v18） |
+| `member_tokens_used` | `jti`、`exp` | 使用済みの会員トークンの ID（v19。トークン自体は保存しない）。期限を過ぎたら削除 |
 | `kb_manual` | `kind`（add / override / hide）、`target_key`（取得 FAQ の質問文ハッシュ）、`target_q`、`category`、`q`、`a`、`enabled` | ナレッジの手動登録（v9）。knowledge.json とは別に保存し、読み込み時に合わせる。変更のたびに `settings.kb_version` を +1 |
 
 - 会話を削除すると、そのメッセージとチケットも削除されます

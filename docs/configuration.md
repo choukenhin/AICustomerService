@@ -60,6 +60,9 @@
 | `AMAZON_SYNC_MINUTES` | `5` | メールで動くときの自動取得の間隔（分） |
 | `AMAZON_SYNC_DAYS` | `30` | 1 回の取得で読む日数（1〜365） |
 | `AMAZON_SELLER_CENTRAL_URL` | `https://sellercentral.amazon.co.jp/messaging/inbox` | 「セラーセントラルで開く」のリンク先（https のみ） |
+| `MEMBER_TOKEN_SECRET` | 開発環境：起動ごとにランダム／本番：なし | v19：EC サイト（EC-CUBE）と共有する会員トークンの署名の鍵（32 文字以上）。第 1 期は EC-CUBE と未接続のため、本番では設定しても会員機能は動かない（全員ゲスト）。`member-requirements.md` |
+| `MEMBER_SESSION_MINUTES` | `30` | v19：会員の注文照会が使える時間（最後の確認・会話からの分） |
+| `MEMBER_RECENT_ORDERS` | `5` | v19：会員の「最近のご注文」に並べる件数（1〜20） |
 | `OSS_BUCKET` | （なし） | `deploy/backup.sh` が使用。設定するとバックアップを OSS にもアップロード（例：`oss://bucket/ai-support-backup`） |
 
 ## AI モデルの設定

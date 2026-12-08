@@ -36,7 +36,7 @@ from typing import Any, Literal, Optional
 
 import anthropic
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -49,6 +49,7 @@ import notify
 import orders
 import rakuten
 import amazon
+import ecshop
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent
@@ -79,6 +80,7 @@ llm_usage._load_price_overrides()
 notify.load_config()
 rakuten.load_config()
 amazon.load_config()
+ecshop.load_config()     # v19：会員連携（MEMBER_*）
 
 
 def _env_int(name: str, default: int) -> int:
@@ -192,7 +194,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     title       TEXT NOT NULL DEFAULT '',
     pending     TEXT,                             -- マルチターン継続状態（JSON）
     verified    TEXT,                             -- 本人確認済み注文番号（JSON 配列）
-    order_fails TEXT                              -- v14：注文照会の失敗回数（JSON {"email": n, "orderNo": n}）
+    order_fails TEXT,                             -- v14：注文照会の失敗回数（JSON {"email": n, "orderNo": n}）
+    member_id   TEXT,                             -- v19：EC サイトの会員 ID（非会員は NULL）
+    member_label TEXT,                            -- v19：ようこそメッセージの呼び方（「たなかさん」「李様」）
+    member_at   REAL                              -- v19：会員を最後に確かめた（または会員が話した）日時
 );
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -235,6 +240,9 @@ COLUMN_MIGRATIONS = [
     ("sessions", "pending", "ALTER TABLE sessions ADD COLUMN pending TEXT"),
     ("sessions", "verified", "ALTER TABLE sessions ADD COLUMN verified TEXT"),
     ("sessions", "order_fails", "ALTER TABLE sessions ADD COLUMN order_fails TEXT"),   # v14
+    ("sessions", "member_id", "ALTER TABLE sessions ADD COLUMN member_id TEXT"),       # v19
+    ("sessions", "member_label", "ALTER TABLE sessions ADD COLUMN member_label TEXT"), # v19
+    ("sessions", "member_at", "ALTER TABLE sessions ADD COLUMN member_at REAL"),       # v19
     ("sessions", "category", "ALTER TABLE sessions ADD COLUMN category TEXT"),   # 会話の主分類
     ("tickets", "body", "ALTER TABLE tickets ADD COLUMN body TEXT"),             # v15
     ("tickets", "email", "ALTER TABLE tickets ADD COLUMN email TEXT"),           # v15
@@ -279,6 +287,7 @@ def init_db() -> None:
         conn.executescript(llm_usage.LLM_USAGE_SCHEMA)  # v12：AI のトークン使用量・推定費用（llm_usage.py）
         conn.executescript(rakuten.RAKUTEN_SCHEMA)      # v17：楽天の問い合わせの写し（rakuten.py）
         conn.executescript(amazon.AMAZON_SCHEMA)        # v18：Amazon の購入者メッセージの写し（amazon.py）
+        conn.executescript(ecshop.MEMBER_SCHEMA)        # v19：使用済みの会員トークン（ecshop.py）
         for table, col, sql in COLUMN_MIGRATIONS:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
@@ -422,6 +431,7 @@ def purge_old_sessions() -> int:
                               (now - RETENTION_DAYS * 86400,)).rowcount
             rakuten.purge(conn, now - RETENTION_DAYS * 86400)     # v17：楽天の問い合わせの写し（件数には数えない）
             amazon.purge(conn, now - RETENTION_DAYS * 86400)      # v18：Amazon のメッセージの写し（件数には数えない）
+        ecshop.purge(conn, now)        # v19：期限切れの使用済みトークン
         llm_usage.purge(conn, now)     # v12：使用量の記録は会話とは別に KEEP_DAYS 日残す（件数には数えない）
         # v13：送信済み・失敗の通知の記録。v15：お客様へのお知らせ（アドレス・リンク入り）は INQUIRY_RESUME_DAYS 日で消す
         notify.purge(conn, now, INQUIRY_RESUME_DAYS)
@@ -896,16 +906,77 @@ def status(request: Request):
             "shop_name": shop.get("name", "")}
 
 
+class SessionIn(BaseModel):
+    member_token: Optional[str] = Field(default=None, max_length=ecshop.MAX_TOKEN_CHARS)   # v19
+
+
+class MemberIn(BaseModel):
+    member_token: Optional[str] = Field(default=None, max_length=ecshop.MAX_TOKEN_CHARS)
+
+
+def _member_claims(token: Optional[str]) -> Optional[dict]:
+    """v19：会員トークンを確かめる。会員機能が無い・トークンが無い・不正なら None（非会員として扱う。エラーにはしない）。"""
+    if not token or not ecshop.enabled(IS_PROD):
+        return None
+    try:
+        return ecshop.verify_token(token, ecshop.secret(IS_PROD))
+    except ecshop.MemberTokenError as e:
+        log.info("会員トークンを受け付けませんでした：%s", e)
+        return None
+
+
+def _member_view(label: Optional[str]) -> Optional[dict]:
+    return {"label": label} if label else None
+
+
 @app.post("/api/sessions")
-def create_session(request: Request):
+def create_session(request: Request, body: Optional[SessionIn] = None):
     rate_limit(request, "session", 20)
     # 推測されにくい ID にする（他人の会話に書き込まれないように）
     sid = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(8)
     now = time.time()
+    claims = _member_claims(body.member_token if body else None)
     with db() as conn:
-        conn.execute("INSERT INTO sessions(id, created_at, updated_at, status) VALUES(?, ?, ?, ?)",
-                     (sid, now, now, SESSION_ACTIVE))
-    return {"id": sid}
+        # v19：トークンは 1 回だけ使える（使用済みなら非会員として始める）
+        if claims and not ecshop.consume_jti(conn, claims):
+            claims = None
+        label = ecshop.member_label(claims) if claims else None
+        conn.execute("INSERT INTO sessions(id, created_at, updated_at, status, member_id, member_label, member_at) "
+                     "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                     (sid, now, now, SESSION_ACTIVE, claims["cid"] if claims else None, label,
+                      now if claims else None))
+    return {"id": sid, "member": _member_view(label)}
+
+
+@app.post("/api/sessions/{sid}/member")
+def session_member(sid: str, body: MemberIn, request: Request):
+    """v19：保存しておいた会話を開き直すとき、EC サイトのログイン状態が会話の会員と同じか確かめる。
+
+    同じ（同じ会員・どちらも非会員）なら会員の確認日時を更新して {member} を返す。違う（別の会員・ログアウト・
+    ログイン）なら 409：お客様画面は新しい会話を始める（共用 PC で前の人の会話・注文を見せないため）。
+    不一致のときはトークンを使用済みにしない（新しい会話を作るときに使えるように）。
+    """
+    rate_limit(request, "member", 30)
+    claims = _member_claims(body.member_token)
+    with db() as conn:
+        _resumable(conn, sid)
+        s = conn.execute("SELECT member_id FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if (s["member_id"] or None) != (claims["cid"] if claims else None):
+            raise HTTPException(409, "ログインの状態が変わりました")
+        if not claims:
+            return {"member": None}
+        if not ecshop.consume_jti(conn, claims):
+            raise HTTPException(409, "ログインの状態を確認できませんでした")
+        label = ecshop.member_label(claims)
+        conn.execute("UPDATE sessions SET member_label = ?, member_at = ? WHERE id = ?", (label, time.time(), sid))
+    return {"member": _member_view(label)}
+
+
+def _member_valid(row, now: Optional[float] = None) -> bool:
+    """v19：会話の会員が今も有効か（最後の確認・会話から MEMBER_SESSION_MINUTES 分以内、会員機能が使える）。"""
+    now = time.time() if now is None else now
+    return bool(row["member_id"] and row["member_at"] and now - row["member_at"] <= ecshop.SESSION_MINUTES * 60
+                and ecshop.enabled(IS_PROD))
 
 
 @app.get("/api/sessions/{sid}/history")
@@ -920,6 +991,7 @@ def session_messages(sid: str, request: Request):
     rate_limit(request, "history", 30)
     with db() as conn:
         inquiry = _resumable(conn, sid)
+        srow = conn.execute("SELECT member_id, member_label, member_at FROM sessions WHERE id = ?", (sid,)).fetchone()
         rows = conn.execute(
             "SELECT id, role, content, meta, created_at FROM messages WHERE session_id = ? "
             "ORDER BY id DESC LIMIT 60", (sid,)
@@ -934,7 +1006,9 @@ def session_messages(sid: str, request: Request):
             if meta.get("form"):
                 item["form"] = _form_view(meta["form"])
         items.append(item)
-    return {"messages": items, **_inquiry_view(inquiry)}
+    # v19：会員の呼び方（会員として有効な間だけ）。ようこそメッセージに使う
+    member = _member_view(srow["member_label"]) if _member_valid(srow) else None
+    return {"messages": items, "member": member, **_inquiry_view(inquiry)}
 
 
 def _resumable(conn, sid: str) -> bool:
@@ -1179,13 +1253,16 @@ def _ensure_session(sid: str) -> None:
 
 
 class TurnState(set):
-    """本人確認済みの注文番号（set）。v14：会話の注文照会の失敗回数 fails も持つ。"""
+    """本人確認済みの注文番号（set）。v14：会話の注文照会の失敗回数 fails も持つ。
+    v19：member = ログイン中の会員（ecshop.MemberContext）、非会員・期限切れは None。"""
     fails: dict
+    member = None
 
 
 def _load_turn_state(sid: str) -> tuple[Optional[dict], TurnState, list]:
     with db() as conn:
-        srow = conn.execute("SELECT pending, verified, order_fails FROM sessions WHERE id = ?", (sid,)).fetchone()
+        srow = conn.execute("SELECT pending, verified, order_fails, member_id, member_label, member_at "
+                            "FROM sessions WHERE id = ?", (sid,)).fetchone()
         if not srow:
             raise HTTPException(404, "会話が見つかりません")
         pending = json.loads(srow["pending"]) if srow["pending"] else None
@@ -1195,13 +1272,20 @@ def _load_turn_state(sid: str) -> tuple[Optional[dict], TurnState, list]:
         except ValueError:
             fails = {}
         verified.fails = fails if isinstance(fails, dict) else {}
+        now = time.time()
+        if _member_valid(srow, now):
+            # v19：会員が話している間は有効期限を延ばす（ログイン状態の変化はページを開くたびに確かめる）
+            verified.member = ecshop.MemberContext(srow["member_id"], srow["member_label"] or "",
+                                                   ecshop.get_client(IS_PROD), ecshop.RECENT_ORDERS)
+            conn.execute("UPDATE sessions SET member_at = ? WHERE id = ?", (now, sid))
         history = _load_history(conn, sid)
     return pending, verified, history
 
 
 def _handle_turn(eng, text: str, pending: Optional[dict], verified: set) -> dict:
     """engine で 1 ターン処理し、本人確認の成立（#5）と失敗回数（v14）を verified に反映する。"""
-    res = eng.handle(text, pending, verified, getattr(verified, "fails", None))   # v3 #3：確認済みの注文は再確認しない
+    res = eng.handle(text, pending, verified, getattr(verified, "fails", None),   # v3 #3：確認済みの注文は再確認しない
+                     member=getattr(verified, "member", None))                       # v19：会員
     if isinstance(verified, TurnState):
         verified.fails = res.get("fails") or {}
     _update_verified(eng, verified, res, pending, text)
@@ -2993,7 +3077,7 @@ app.include_router(admin_api)
 _ASSET_REF = re.compile(r'((?:href|src)=")(/?(?:css|js)/[\w.-]+\.(?:css|js))(")')
 
 
-def _page(name: str) -> HTMLResponse:
+def _page(name: str, subs: Optional[dict] = None) -> HTMLResponse:
     """HTML を返す。参照している CSS/JS の URL にファイルの更新時刻を付ける（例：js/admin.js?v=1795640000）。
 
     ファイルを更新すると URL が変わるので、ブラウザが古い JS/CSS をキャッシュから使い続けて
@@ -3001,6 +3085,8 @@ def _page(name: str) -> HTMLResponse:
     HTML 自体は no-store にして、常に最新の URL を取りに来させる。
     """
     html_text = (FRONTEND_DIR / name).read_text(encoding="utf-8")
+    for k, v in (subs or {}).items():       # v19：開発用ページの差し込み（値は呼び出し側でエスケープ済み）
+        html_text = html_text.replace(k, v)
 
     def stamp(m: re.Match) -> str:
         f = FRONTEND_DIR / m.group(2).lstrip("/")
@@ -3016,10 +3102,55 @@ def index():
 
 
 if not IS_PROD:
+    DEMO_EC_COOKIE = "demo_ec_member"
+
     @app.get("/widget-demo")
-    def widget_demo():
-        """開発用：EC サイトにチャットウィジェット（js/widget.js）を置いたときの動作確認ページ。"""
-        return _page("widget-demo.html")
+    def widget_demo(request: Request):
+        """開発用：EC サイトにチャットウィジェット（js/widget.js）を置いたときの動作確認ページ。
+        v19：偽の EC-CUBE として、上部で「ゲスト / 会員」を切り替えられる（ログイン状態は Cookie）。"""
+        client = ecshop.get_client(IS_PROD)
+        members = list(getattr(client, "members", {}).values()) if client is not None else []
+        current = request.cookies.get(DEMO_EC_COOKIE, "")
+        current = current if any(m["id"] == current for m in members) else ""
+        esc = html_lib.escape
+
+        def link(mid: str, text: str) -> str:
+            cls = ' class="on" aria-current="true"' if mid == current else ""
+            href = "/widget-demo/login" + (f"?m={esc(mid)}" if mid else "")
+            return f'<a href="{href}"{cls}>{esc(text)}</a>'
+
+        links = [link("", "ゲスト（未ログイン）")]
+        for m in members:
+            name = m["nickname"] or f"{m['last_name']}（ニックネームなし）"
+            links.append(link(m["id"], f"会員 {name}・注文 {len(m['orders'])} 件"))
+        bar = ('<div class="ec-demo-bar"><b>デモ用 EC ログイン</b>（偽の EC-CUBE。切り替えるとチャットは新しい会話になります）：'
+               + "".join(links) + "</div>")
+        who = next((m for m in members if m["id"] == current), None)
+        login = esc((who["nickname"] or who["last_name"]) + " さん") if who else "ログイン"
+        return _page("widget-demo.html", {"<!--DEMO_MEMBER_BAR-->": bar, "<!--DEMO_LOGIN-->": login})
+
+    @app.get("/widget-demo/login")
+    def widget_demo_login(m: str = ""):
+        """開発用：偽の EC サイトにログインする（m = デモ会員 ID、空ならログアウト）。"""
+        resp = RedirectResponse("/widget-demo", status_code=303)
+        client = ecshop.get_client(IS_PROD)
+        if m and client is not None and hasattr(client, "member") and client.member(m):
+            resp.set_cookie(DEMO_EC_COOKIE, m, httponly=True, samesite="lax")
+        else:
+            resp.delete_cookie(DEMO_EC_COOKIE)
+        return resp
+
+    @app.post("/widget-demo/token")
+    def widget_demo_token(request: Request):
+        """開発用：EC-CUBE の /chat/token の代わり。ログイン中なら会員トークンを返す（docs/member-requirements.md 第 5 節）。"""
+        if request.headers.get("x-requested-with") != "XMLHttpRequest":
+            raise HTTPException(400, "X-Requested-With が必要です")
+        client = ecshop.get_client(IS_PROD)
+        m = client.member(request.cookies.get(DEMO_EC_COOKIE, "")) if client is not None and hasattr(client, "member") else None
+        headers = {"Cache-Control": "no-store"}
+        if not m:
+            return JSONResponse({"member": False}, headers=headers)
+        return JSONResponse({"member": True, "token": ecshop.issue_token(m, ecshop.secret(IS_PROD))}, headers=headers)
 
 
 _SESSION_LINK_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")

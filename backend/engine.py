@@ -622,14 +622,25 @@ class Engine:
                 "form": FORM_ORDER, "solved": False}
 
     # ---- 本人確認（#5） ----
-    def _lookup_order(self, no: str, slots: dict, verified=frozenset()) -> tuple[Optional[dict], Optional[str]]:
+    def _lookup_order(self, no: str, slots: dict, verified=frozenset(),
+                      member=None) -> tuple[Optional[dict], Optional[str]]:
         """注文を返す。本人確認が未完了なら (None, 'verify')、存在しなければ (None, 'notfound')、
         読み取り失敗なら (None, 'error')。
+
+        v19：会員（member）は、その会員の注文ならメールアドレスを聞かずに返す。会員の注文でなければ
+        （別のアドレスで非会員として購入した等）、非会員と同じくメールアドレスで確かめる。
 
         v14：存在しない注文番号はその場でお客様に伝える（v6 では存在する番号と同じくメールを求めていたが、
         番号の打ち間違いに気づけなかった）。番号の有無は分かるようになるが、注文の中身は本人確認なしでは見せない。
         存在しない番号は会話全体で MAX_ORDER_NO_TRIES 回、メールの不一致は MAX_EMAIL_TRIES 回まで。
         """
+        if member is not None:
+            try:
+                mo = member.get_order(no)
+            except Exception:  # noqa: BLE001  EC サイトの障害等
+                return None, "error"
+            if mo:
+                return mo, None
         try:
             o = self.orders.get(no)
         except Exception:  # noqa: BLE001  DB の障害等。「見つからない」とは区別する
@@ -643,9 +654,11 @@ class Engine:
 
     # ---- メイン ----
     def handle(self, text: str, pending: Optional[dict] = None, verified=None,
-               fails: Optional[dict] = None) -> dict:
+               fails: Optional[dict] = None, member=None) -> dict:
         """1 ターン処理する。verified：この会話で本人確認済みの注文番号（v3 #3）。
         fails：この会話での注文照会の失敗回数 {"email": n, "orderNo": n}（v14）。更新後の値を戻り値の fails で返す。
+        member：EC サイトにログイン中の会員（ecshop.MemberContext、v19）。非会員は None。
+        会員と非会員で違うのは注文照会・配送状況だけ。
         """
         verified = frozenset(verified or ())
         fails = {k: int(v) for k, v in (fails or {}).items() if k in _FAIL_SLOTS.values()}
@@ -737,7 +750,7 @@ class Engine:
                                "name": next(i["name"] for i in INTENTS if i["id"] == pending["intent"]),
                                "confidence": 1.0, "hit": ["会話の文脈"]}
                 trace.append({"step": "スロット補完", "detail": f"{intent_info['name']} · {slots}"})
-                result = self._dispatch(pending["intent"], text, slots, lang, trace, verified)
+                result = self._dispatch(pending["intent"], text, slots, lang, trace, verified, member)
                 result.setdefault("_slots", slots)
 
         # ---- 意図認識 ----
@@ -777,7 +790,7 @@ class Engine:
                 elif attempt_bad:
                     slots["badOrderNo"] = attempt_bad
                     trace.append({"step": "エンティティ抽出", "detail": f"注文番号の形式が不正 = {attempt_bad}"})
-                result = self._dispatch(intent_info["id"], text, slots, lang, trace, verified)
+                result = self._dispatch(intent_info["id"], text, slots, lang, trace, verified, member)
             elif intent_info["id"] == "unknown" and is_unclear(text):
                 # v15.1：内容が読み取れない入力（「hh」等）は、フォームを出さず AI も呼ばずに再入力をお願いする
                 intent_info = {"id": "unclear", "type": "intent", "name": "内容不明", "confidence": 0.9,
@@ -874,12 +887,14 @@ class Engine:
 
     # ---- 業務処理の振り分け ----
     def _dispatch(self, intent_id: str, text: str, slots: dict, lang: str, trace: list,
-                  verified=frozenset()) -> dict:
+                  verified=frozenset(), member=None) -> dict:
         fn = getattr(self, f"_h_{intent_id}", None)
         if not fn:
             return {"text": t(lang, "承知しました。", "好的。"), "solved": False, "_slots": slots}
         if intent_id in ORDER_INTENTS:
-            out = fn(text, slots, lang, verified)
+            if member is not None:
+                trace.append({"step": "会員", "detail": f"ログイン中の会員（{member.id}）→ 会員の注文はメール確認なし"})
+            out = fn(text, slots, lang, verified, member)
         else:
             out = fn(text, slots, lang)
         out["_slots"] = slots
@@ -916,35 +931,70 @@ class Engine:
                  f'<br><span class="muted">（演示用：{nos}）</span>') if self.demo_hints else ""
         return {"ask": "orderNo", "text": text + hint}
 
-    def _h_order_query(self, text, slots, lang, verified=frozenset()):
+    def _member_orders(self, lang: str, member) -> dict:
+        """v19：会員の「最近のご注文」を並べ、ボタン（「注文 100001」）で選んでもらう。"""
+        try:
+            recent = member.recent_orders()
+        except Exception:  # noqa: BLE001  EC サイトの障害等
+            return self._order_error(lang)
+        if not recent:
+            return {"ask": "orderNo",
+                    "text": t(lang,
+                              "会員さまのご注文履歴が見つかりませんでした。ゲストとしてご購入の場合は、6 桁のご注文番号をご入力ください。",
+                              "未找到您的会员订单记录。如果是以游客身份购买的，请输入 6 位订单号。")}
+        rows = "".join(
+            f'<div class="order-row"><b>{escape(o["order_no"])}</b>　<span class="muted">{escape(o.get("ordered") or "")}</span>　'
+            f'<span class="tag">{escape(o["status"])}</span><br><span class="muted">{escape(o["product"])}</span></div>'
+            for o in recent)
+        card = (f'<div class="card"><div class="card-title">{t(lang, "最近のご注文", "最近的订单")}</div>{rows}</div>')
+        return {"ask": "orderNo",
+                "text": t(lang, "どのご注文をお調べしますか？ 下のボタンから選ぶか、ご注文番号をご入力ください。",
+                          "要查询哪个订单？请点击下方按钮，或输入订单号。") + card,
+                "quick": [f"注文 {o['order_no']}" for o in recent]}
+
+    def _not_member_order(self, lang: str, slots: dict, member) -> dict:
+        """本人確認が必要（メールアドレス）。v19：会員なら、会員の注文には無かったことを先に伝える。"""
+        out = self._ask_email(lang, slots["orderNo"], slots)
+        if member is not None and out.get("ask") == "email" and not slots.get("email"):
+            out["text"] = t(lang,
+                            f"ご注文 {escape(slots['orderNo'])} は、ログイン中の会員さまのご注文には見つかりませんでした。"
+                            "ゲストとしてご購入の場合は、",
+                            f"订单 {escape(slots['orderNo'])} 不在您当前登录的会员订单中。如果是以游客身份购买的，") + out["text"]
+        return out
+
+    def _h_order_query(self, text, slots, lang, verified=frozenset(), member=None):
+        if not slots.get("orderNo") and member is not None and not slots.get("badOrderNo"):
+            return self._member_orders(lang, member)
         if not slots.get("orderNo"):
             return self._ask_order_no(lang, slots, "かしこまりました。6 桁のご注文番号をご入力ください。",
                                       "好的，请输入 6 位订单号。")
         if slots.get("orderNoTries", 0) >= MAX_ORDER_NO_TRIES:
             return self._verify_blocked(lang)
-        o, err = self._lookup_order(slots["orderNo"], slots, verified)
+        o, err = self._lookup_order(slots["orderNo"], slots, verified, member)
         if err == "error":
             return self._order_error(lang)
         if err == "notfound":
             return self._order_not_found(lang, slots)
         if err == "verify":
-            return self._ask_email(lang, slots["orderNo"], slots)
+            return self._not_member_order(lang, slots, member)
         return {"text": t(lang, "ご注文内容は以下のとおりです。", "您的订单信息如下。") + self._order_card(slots["orderNo"], o),
                 "solved": True}
 
-    def _h_logistics(self, text, slots, lang, verified=frozenset()):
+    def _h_logistics(self, text, slots, lang, verified=frozenset(), member=None):
+        if not slots.get("orderNo") and member is not None and not slots.get("badOrderNo"):
+            return self._member_orders(lang, member)
         if not slots.get("orderNo"):
             return self._ask_order_no(lang, slots, "配送状況をお調べします。6 桁のご注文番号をご入力ください。",
                                       "我来帮您查询配送状况，请输入 6 位订单号。")
         if slots.get("orderNoTries", 0) >= MAX_ORDER_NO_TRIES:
             return self._verify_blocked(lang)
-        o, err = self._lookup_order(slots["orderNo"], slots, verified)
+        o, err = self._lookup_order(slots["orderNo"], slots, verified, member)
         if err == "error":
             return self._order_error(lang)
         if err == "notfound":
             return self._order_not_found(lang, slots)
         if err == "verify":
-            return self._ask_email(lang, slots["orderNo"], slots)
+            return self._not_member_order(lang, slots, member)
         if o["status"] == order_store.STATUS_CANCELLED:
             return {"text": t(lang,
                               f"ご注文 {escape(slots['orderNo'])} はキャンセル済みのため、発送はございません。",

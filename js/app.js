@@ -17,6 +17,7 @@
   let online = false;
   let brand = { name: "いいもの本舗", botName: "AIサポート" };
   let busy = false;
+  let member = null;          // v19：ログイン中の会員 {label}（「たなかさん」等）。非会員は null
 
   const params = new URLSearchParams(location.search);
   const DEMO = params.get("demo") === "1";
@@ -48,6 +49,33 @@
       if (canHover) input.focus();
     });
     $("#privacy-more").onclick = () => document.body.classList.add("privacy-open");
+  }
+
+  // ---------- v19：会員トークン（EC サイトのログイン状態） ----------
+  // widget.js に ais:member-request を送ると、EC サイトから受け取ったトークンを ais:member で返してくる。
+  // トークンは 1 回しか使えないので、会話を作る・開き直すたびに求める。返事が無い（古い widget.js・
+  // 埋め込みでない）ときは非会員として扱い、以後は待たない。トークンの確認はサーバーが行う。
+  let memberSupported = EMBED ? null : false;
+  let memberWaiter = null;
+  if (EMBED) {
+    window.addEventListener("message", e => {
+      if (e.source !== window.parent || !e.data || e.data.type !== "ais:member" || !memberWaiter) return;
+      const w = memberWaiter;
+      memberWaiter = null;
+      w({ supported: !!e.data.supported, token: typeof e.data.token === "string" ? e.data.token : null });
+    });
+  }
+  function requestMemberToken() {
+    if (memberSupported === false) return Promise.resolve({ supported: false, token: null });
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        memberWaiter = null;
+        memberSupported = false;
+        resolve({ supported: false, token: null });
+      }, 3000);
+      memberWaiter = r => { clearTimeout(timer); memberSupported = r.supported; resolve(r); };
+      notifyParent("ais:member-request");
+    });
   }
 
   // ---------- 会話の復元（#28）：再読み込み・EC サイト内のページ移動後も、同じタブなら会話を続ける ----------
@@ -482,11 +510,15 @@
     wrap.appendChild(fb);
   }
 
+  // v19：会員は呼び名（ニックネーム「〇〇さん」／姓「〇〇様」）、非会員は「ゲスト様」で呼びかける
   function welcome() {
     msgBox.innerHTML = "";
+    const who = member ? escapeHtml(member.label) : "ゲスト様";
+    const note = member ? "<br>ログイン中の会員さまは、ご注文番号やメールアドレスの入力なしでご注文状況を確認できます。" : "";
     addMsg("bot",
-      `<b>${escapeHtml(brand.name)}</b>（業務用手袋・ゴミ袋・衛生用品の通販）へようこそ！${escapeHtml(brand.botName)}がご質問にお答えします。<br>日本語・中国語どちらでもご質問いただけます。よくあるご質問はこちら：`,
-      ["送料はいくら？", "いつ発送されますか？", "食品に使える手袋は？", "PVC手袋とニトリル手袋の違い", "注文照会", "有人対応"]);
+      `${who}、<b>${escapeHtml(brand.name)}</b>（業務用手袋・ゴミ袋・衛生用品の通販）へようこそ！${escapeHtml(brand.botName)}がご質問にお答えします。${note}<br>日本語・中国語どちらでもご質問いただけます。よくあるご質問はこちら：`,
+      ["送料はいくら？", "いつ発送されますか？", "食品に使える手袋は？", "PVC手袋とニトリル手袋の違い",
+       member ? "最近のご注文を確認" : "注文照会", "有人対応"]);
   }
 
   function showStatus() {
@@ -495,7 +527,12 @@
 
   // 会話を作る。失敗したら sessionId を空にする（bug B6：以前は古い会話 ID が残り、新しい会話のつもりで古い会話に書き込んでいた）
   async function createSession() {
-    try { sessionId = (await api("POST", "/api/sessions")).id; }
+    const { token } = await requestMemberToken();          // v19：ログイン中の会員なら会話に結び付ける
+    try {
+      const res = await api("POST", "/api/sessions", token ? { member_token: token } : undefined);
+      sessionId = res.id;
+      member = res.member || null;
+    }
     catch (e) { console.warn(e); sessionId = null; }
     saveSid(sessionId);
     return !!sessionId;
@@ -513,15 +550,30 @@
     stopPolling();
     lastId = 0;
     agentAfter = 0;
+    sessionId = null;
+    member = null;
+    if (online) await createSession();     // v19：会員かどうかで、ようこそメッセージの呼びかけが変わる
     welcome();
     showStatus();
-    sessionId = null;
-    if (online) await createSession();
   }
 
   // 保存しておいた会話を描き直す。期限切れ・削除済みなら false（新しい会話を始める）
   async function restoreConversation(id) {
     let data;
+    // v19：EC サイトのログイン状態が、この会話の会員と違えば（別の会員・ログアウト・ログイン）新しい会話にする。
+    // お問い合わせ中の会話でも /end は呼ばない（お知らせメールのリンクからは引き続き開ける）
+    const tk = await requestMemberToken();
+    if (tk.supported) {
+      try { await api("POST", `/api/sessions/${encodeURIComponent(id)}/member`, { member_token: tk.token }); }
+      catch (e) {
+        if (e.status === 409) {                    // 404 等は下の履歴の取得で扱う
+          const inq = inquiryRec();
+          if (inq && inq.id === id) forgetInquiry();
+          saveSid(null);
+          return false;
+        }
+      }
+    }
     try { data = await api("GET", `/api/sessions/${encodeURIComponent(id)}/history`); }
     catch (e) {
       const inq = inquiryRec();
@@ -530,6 +582,7 @@
     }
     sessionId = id;
     saveSid(id);
+    member = data.member || null;
     stopPolling();
     lastId = 0;
     welcome();
@@ -579,7 +632,8 @@
 
   // ---------- 起動 ----------
   (async () => {
-    welcome();
+    // v19：埋め込み時は会員かどうかが分かってから、ようこそメッセージを出す（呼びかけが変わるため）
+    if (!EMBED) welcome();
     try {
       const status = await api("GET", "/api/status");
       online = !!status.online;
@@ -599,6 +653,7 @@
       if (!restored && !(saved && await restoreConversation(saved))) await newConversation(false);
       if (resumeError) addMsg("bot", escapeHtml(resumeError));
     } else {
+      welcome();
       $("#status").innerHTML = `<i class="dot gray"></i>オフラインモード`;
     }
     if (EMBED && canHover) input.focus();

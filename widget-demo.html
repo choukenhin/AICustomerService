@@ -13,7 +13,10 @@
     開発環境だけで表示（/widget-demo）。EC サイトのページに widget.js を置いた状態を再現するダミーのページ。
     EC サイトに置くのは、いちばん下の <script> の 1 行だけ（本番は https://<チャットのドメイン>/js/widget.js）。
     リンクはすべてこのページ自身（?page=…）なので、ページを移動しても会話・開閉状態が続くことを確認できる。
+    v19：上部のバーで偽の EC-CUBE のログイン状態（ゲスト / デモ会員）を切り替える。widget.js の
+    data-member-token-url は EC-CUBE の会員トークン発行 URL の代わり（docs/member-requirements.md 第 0 節）。
   -->
+  <!--DEMO_MEMBER_BAR-->
   <div class="ec-top">5,000円以上のご注文で送料無料｜平日 14 時までのご注文は当日発送</div>
   <header class="ec-head">
     <a href="/widget-demo"><img src="/img/logo-iimono.png" alt="いいもの本舗"></a>
@@ -21,7 +24,7 @@
       <input name="q" placeholder="キーワードで探す（例：ニトリル手袋）" autocomplete="off"><button>検索</button>
     </form>
     <div class="ec-icons">
-      <a href="/widget-demo?page=login">👤<span class="txt"> ログイン</span></a>
+      <a href="/widget-demo?page=login">👤<span class="txt"> <!--DEMO_LOGIN--></span></a>
       <a href="/widget-demo?page=favorite">♡<span class="txt"> お気に入り</span></a>
       <a href="/widget-demo?page=cart">🛒<span class="txt"> カート</span></a>
     </div>
@@ -52,6 +55,6 @@
   </div>
 
   <!-- EC サイトに置くのはこの 1 行だけ -->
-  <script src="/js/widget.js" async></script>
+  <script src="/js/widget.js" data-member-token-url="/widget-demo/token" async></script>
 </body>
 </html>
