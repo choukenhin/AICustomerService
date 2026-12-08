@@ -22,7 +22,7 @@
   source      : rule / faq / llm
   solved      : 解決したか
   handover    : 有人対応へ転送したか
-  tickets     : このターンで作成されたチケット [{id, reason, detail}]
+  form        : お問い合わせフォームを出す場合の理由（チケットの種別。v15：提出時にチケットを作る）。出さなければ None
   pending     : マルチターンの継続状態（次ターンへ引き継ぐ。JSON 化可能）
   need_llm    : True の場合、agent.py が Claude で回答すべき（ナレッジ一致・未識別）
 """
@@ -31,8 +31,12 @@ from __future__ import annotations
 
 import html
 import re
+import secrets
 import time
+import unicodedata
 from typing import Any, Optional
+
+import orders as order_store
 
 
 # ============================================================
@@ -95,17 +99,25 @@ def detect_sentiment(text: str) -> dict:
 
 # 「番号」単体は汎用的すぎる（郵便番号・電話番号などを誤検出する）ので入れない。
 ORDER_CONTEXT = ["注文", "订单", "order", "単号", "查单", "配送", "物流", "返金", "退款", "届"]
-_SIX_DIGITS = re.compile(r"(?:^|\D)(\d{6})(?!\d)")
+# 半角数字だけを対象にする（\d は全角数字にも一致し、「１００００１」が DB と一致しなくなるため）。
+# 入力は先に NFKC で全角→半角に正規化する。
+_SIX_DIGITS = re.compile(r"(?:^|[^0-9])([0-9]{6})(?![0-9])")
+ORDER_NO_LEN = 6
+
+
+def _nfkc(text: str) -> str:
+    return unicodedata.normalize("NFKC", text)
 
 
 def extract_order_no(text: str, *, force: bool = False) -> Optional[str]:
-    """6 桁の注文番号を抽出する。
+    """6 桁の注文番号を抽出する（全角数字は半角にして返す）。
 
     #8 対策：どんな 6 桁数字でも拾うのをやめ、以下のいずれかのときだけ抽出する。
       - force=True（スロット補完で注文番号を待っている）
       - 文中に注文関連の語がある
       - 文字列全体がほぼ番号だけ（例：「100001」）
     """
+    text = _nfkc(text)
     m = _SIX_DIGITS.search(text)
     if not m:
         return None
@@ -116,10 +128,50 @@ def extract_order_no(text: str, *, force: bool = False) -> Optional[str]:
     # 文字列全体がほぼ番号だけ（「100001」「100003です」等）。
     # 数字・空白を除いた残りが 2 文字以内のときだけ番号とみなす
     # （「郵便番号は123456です」のような長い文は拾わない）。
-    rest = re.sub(r"[\d\s　]", "", text)
+    rest = re.sub(r"[0-9\s]", "", text)
     if len(rest) <= 2:
         return m.group(1)
     return None
+
+
+def number_attempt(text: str) -> Optional[str]:
+    """入力がほぼ番号だけ（「1000001」「100-001」「100001です」等）なら、その数字列を返す。
+
+    桁数が違う・ハイフン入りなど、注文番号として正しくない入力も「番号を入力しようとした」と判断するために使う。
+    以前はこうした入力がナレッジ検索で商品（「1000枚」等）に一致し、注文照会の流れを外れて AI に回されていた。
+    """
+    s = _nfkc(text).strip()
+    digits = re.sub(r"[^0-9]", "", s)
+    rest = re.sub(r"[0-9\s\-#]", "", s)
+    if 5 <= len(digits) <= 20 and len(rest) <= 2:
+        return digits
+    return None
+
+
+# 文中のメールアドレス。本人確認（extract_email）と、AI に送る前の伏せ字（main._mask_for_llm）で共用する
+EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+
+
+def extract_email(text: str) -> Optional[str]:
+    """文中のメールアドレス（最初の 1 つ）を返す。全角は半角にしてから探す（bug B2）。"""
+    m = EMAIL_IN_TEXT.search(_nfkc(text))
+    return m.group(0) if m else None
+
+
+def mask_emails(text: str, mask: str) -> str:
+    """文中のメールアドレスを mask に置き換える。"""
+    return EMAIL_IN_TEXT.sub(mask, text)
+
+
+def order_no_from_attempt(text: str, *, force: bool = False) -> tuple[Optional[str], Optional[str]]:
+    """(注文番号, 不正な番号) を返す。正しい 6 桁なら前者、番号らしいが 6 桁でなければ後者。"""
+    no = extract_order_no(text, force=force)
+    attempt = number_attempt(text)
+    if not no and attempt and len(attempt) == ORDER_NO_LEN:
+        no = attempt                         # 「100-001」のような区切り入り
+    if no:
+        return no, None
+    return None, attempt
 
 
 # ============================================================
@@ -130,23 +182,82 @@ INTENTS = [
     {"id": "greeting",    "name": "挨拶",       "keywords": ["こんにちは", "こんばんは", "おはよう", "はじめまして", "hello", "hi", "你好", "您好", "在吗"]},
     {"id": "order_query", "name": "注文照会",   "keywords": ["注文状況", "注文照会", "注文番号", "注文を確認", "注文の確認", "注文内容", "订单", "查单"]},
     {"id": "logistics",   "name": "配送状況",   "keywords": ["配送状況", "荷物はどこ", "届いていない", "届かない", "まだ届", "どこまで", "物流", "到哪"]},
-    {"id": "refund",      "name": "返金申請",   "keywords": ["返金", "払い戻し", "退款", "退钱"]},
     {"id": "human",       "name": "有人対応",   "keywords": ["有人", "オペレーター", "担当者", "スタッフと", "人と話", "人工", "真人"]},
     {"id": "thanks",      "name": "お礼・終了", "keywords": ["ありがとう", "助かりました", "以上です", "さようなら", "谢谢", "感谢", "再见"]},
 ]
 
-REFUND_REASONS = ["不要になった", "品質不良", "誤配送", "配送が遅い"]
-REFUND_REASONS_ZH = {"不要になった": "不需要了", "品質不良": "质量问题", "誤配送": "发错货", "配送が遅い": "配送太慢"}
+_ASCII_WORD = re.compile(r"[a-z0-9]+")
+
+
+def is_unclear(text: str) -> bool:
+    """内容が読み取れない入力か（v15.1：「hh」「asdf」「ああああ」「？？？」など）。
+
+    意図を識別できなかったときだけ使う。こうした入力はフォームを出さず（AI も呼ばず）、もう一度入力してもらう。
+      - 文字・数字が無い（記号・絵文字だけ）、または 1 文字だけ
+      - 同じ文字の繰り返し（「hhhh」「ああああ」）
+      - 4 文字以下の英字だけで、すべて大文字ではない（「PVC」「NBR」のような略語は除く）
+    """
+    core = "".join(c for c in _nfkc(text) if unicodedata.category(c)[0] in "LN")
+    if len(core) <= 1:
+        return True
+    if len(set(core.lower())) == 1:
+        return True
+    return core.isascii() and core.isalpha() and len(core) <= 4 and not core.isupper()
+
+
+def keyword_in(keyword: str, lower_text: str) -> bool:
+    """意図のキーワードが文中にあるか。英字だけのキーワード（hi・hello 等）は単語として一致したときだけ
+    （bug B1：「white」「shipping」の中の hi で挨拶と判定されていた）。日本語・中国語は部分一致。"""
+    k = keyword.lower()
+    if _ASCII_WORD.fullmatch(k):
+        return re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", lower_text) is not None
+    return k in lower_text
+
 
 # ③ 要件（AI一次回答）の「人が確認するところ」：
 #   返品・不良品・クレーム、および肌荒れ等の健康・安全に関わる相談は、
 #   AI に自動回答させず、必ず担当者へ引き継ぐ。
-# （返金＝お金の払い戻し依頼は別途、本人確認・確認つきのフローで受け付ける）
+# v6：返金のご相談もチャットでは手続きせず、必ず担当者へ引き継ぐ（REFUND_WORDS）。
 COMPLAINT_WORDS = [
     "返品", "不良品", "不良", "欠陥", "不具合", "破損", "壊れ", "こわれ", "傷んで", "傷がつ",
     "クレーム", "苦情",
     "退货", "次品", "破损", "损坏", "投诉", "瑕疵", "坏了",
 ]
+# v6：返金（払い戻し）の相談。チャットでは手続きせず、注文番号・本人確認も求めずに有人対応へ引き継ぐ。
+REFUND_WORDS = ["返金", "払い戻し", "払戻", "退款", "退钱"]
+
+# v8：返品・返金の「規定の確認」（「返品できますか？」等）は、公式 FAQ に一致すれば原文で答える（AI は使わない）。
+#   以前はこれらの語を含むだけで有人対応へ回され、FAQ「返品できますか？」の答えが表示されなかった。
+#   ・対象にしてよい語：POLICY_TOPIC_WORDS だけ（クレーム・苦情・壊れ・不具合 等が 1 語でもあれば従来どおり有人対応）
+#   ・疑問の形（POLICY_QUESTION_MARKS）で、申し出・実際の出来事の表現（INCIDENT_MARKS）や注文番号を含まないこと
+#   ・健康・お肌の相談（HEALTH_WORDS）は対象外。常に有人対応（安全のため）
+POLICY_TOPIC_WORDS = ["払い戻し", "不良品", "返品", "返金", "交換", "破損", "払戻", "退货", "退款", "换货", "次品", "破损"]
+POLICY_QUESTION_MARKS = ["？", "?", "ますか", "ですか", "でしょうか", "可能", "条件", "規定", "ルール", "場合",
+                         "どうなり", "どうすれば", "方法", "吗", "嗎", "可以", "能不能", "能否", "怎么", "如何", "政策", "规定"]
+INCIDENT_MARKS = [
+    # 申し出・依頼
+    "したい", "させて", "してください", "して下さい", "してほしい", "して欲しい", "お願い", "希望します", "申請",
+    # 実際に起きた出来事（過去・進行）
+    "ました", "ている", "ていた", "てる", "でした", "なった", "届い", "購入した", "買った", "注文した", "頼んだ",
+    "開けたら", "使ったら", "使用したら", "されて",
+    # 中国語
+    "我想", "我要", "想要", "要退", "帮我", "请帮", "给我", "收到", "买的", "买了", "已经", "申请", "到了",
+]
+
+
+def is_policy_question(text: str) -> bool:
+    """返品・返金について、自分の注文の申し出ではなく「規定の確認」をしている質問か（v8）。
+
+    迷う場合は False（＝従来どおり有人対応）に倒す。"""
+    rest = text
+    for w in POLICY_TOPIC_WORDS:
+        rest = rest.replace(w, "")
+    if any(w in rest for w in COMPLAINT_WORDS + REFUND_WORDS):
+        return False                       # クレーム・苦情・壊れ 等が含まれる
+    if any(w in text for w in INCIDENT_MARKS) or re.search(r"\d{4,}", text):
+        return False                       # 申し出・実際の出来事・注文番号らしい数字
+    return any(w in text for w in POLICY_QUESTION_MARKS)
+
 HEALTH_WORDS = [
     "肌荒れ", "かぶれ", "アレルギー", "発疹", "湿疹", "かゆみ", "かゆく", "皮膚", "やけど", "炎症",
     "健康被害", "体調", "アナフィラキシー",
@@ -201,12 +312,12 @@ CATEGORY_RULES: list[tuple[str, list[str]]] = [
                 "快递", "发货", "发送", "多久", "到货", "运费", "邮费", "物流", "什么时候到", "什么时候发", "几天"]),
     (CAT_PRODUCT, ["サイズ", "大きさ", "寸法", "何センチ", "cm", "素材", "材質", "厚さ", "ニトリル", "PVC", "ポリ袋",
                    "ラテックス", "食品", "在庫", "違い", "おすすめ", "手袋", "ゴミ袋", "マスク", "商品",
-                   "尺寸", "大小", "多大", "码", "材质", "库存", "区别", "推荐", "手套", "垃圾袋", "口罩", "商品"]),
+                   "尺寸", "大小", "多大", "码", "材质", "库存", "区别", "推荐", "手套", "垃圾袋", "口罩"]),
 ]
 
 # 意図 → 分類（キーワードに一致しないときの補助）
-_INTENT_CATEGORY = {"refund": CAT_RETURN, "order_query": CAT_SHIP, "logistics": CAT_SHIP, "product": CAT_PRODUCT}
-_DIALOG_INTENTS = ("greeting", "thanks", "human")
+_INTENT_CATEGORY = {"order_query": CAT_SHIP, "logistics": CAT_SHIP, "product": CAT_PRODUCT}
+_DIALOG_INTENTS = ("greeting", "thanks", "human", "unclear")
 
 HANDLING_HUMAN, HANDLING_VERIFY, HANDLING_AUTO = "有人対応", "本人確認", "自動回答"
 
@@ -217,15 +328,15 @@ def categorize(text: str, intent_id: Optional[str] = None, forced: Optional[str]
 
     text          : お客様のメッセージ
     intent_id     : 意図認識の結果（greeting / order_query / refund / faq / product / unknown 等）
-    forced        : 有人対応への強制判定（'health' / 'complaint' / None）
+    forced        : 有人対応への強制判定（'health' / 'complaint' / 'refund' / None）
     pending_intent: 会話の途中（スロット補完中）なら、その流れの意図
     """
     low = text.lower()
     if forced == "health" or any(w in text for w in HEALTH_WORDS):
         return CAT_HEALTH
-    if forced == "complaint" or intent_id == "refund" or any(w in text for w in COMPLAINT_WORDS):
+    if forced in ("complaint", "refund") or any(w in text for w in COMPLAINT_WORDS + REFUND_WORDS):
         return CAT_RETURN
-    if pending_intent in _INTENT_CATEGORY:              # 返金フロー中の「100003」「品質不良」等
+    if pending_intent in _INTENT_CATEGORY:              # 注文照会フロー中の「100001」・メールアドレス等
         return _INTENT_CATEGORY[pending_intent]
     for cat, words in CATEGORY_RULES:
         if any(w.lower() in low for w in words):
@@ -263,6 +374,8 @@ def intent_id_from_name(name: Optional[str]) -> tuple[Optional[str], Optional[st
         return "human", "complaint"
     if name == "健康相談":
         return "human", "health"
+    if name == "返金申請":                  # v6：返金は有人対応へ（旧データの返金フローも同じ扱い）
+        return "human", "refund"
     if name.startswith("FAQ・"):
         return "faq", None
     if name == "商品の問い合わせ":
@@ -273,6 +386,16 @@ def intent_id_from_name(name: Optional[str]) -> tuple[Optional[str], Optional[st
     return "unknown", None
 
 
+# 有人対応へ強制的に引き継ぐ相談の種別 → 意図名・チケット種別 / 処理フローの説明
+_FORCED_NAME = {"complaint": "返品・クレーム", "health": "健康相談", "refund": "返金申請"}
+
+# v15：お問い合わせフォームを出すときの理由（送信されたらチケットの種別になる）。強制の引き継ぎは _FORCED_NAME の名前
+FORM_HUMAN = "有人対応"
+FORM_ORDER = "注文照会"
+FORM_NO_ANSWER = "AI 回答不可"
+_FORCED_DETAIL = {"complaint": "返品・不良・クレーム", "health": "健康・お肌の相談", "refund": "返金の相談"}
+
+
 def handling_of(handover: bool, new_pending: Optional[dict]) -> str:
     """対応方式（有人対応 / 本人確認 / 自動回答）。"""
     if handover:
@@ -280,6 +403,12 @@ def handling_of(handover: bool, new_pending: Optional[dict]) -> str:
     if new_pending and new_pending.get("need") == "email":
         return HANDLING_VERIFY
     return HANDLING_AUTO
+
+
+def new_ticket_id() -> str:
+    """チケットの受付番号。bug B11：以前は「ミリ秒＋時刻から作った小さな数」で、同じ瞬間に作ると重なりえた。
+    ミリ秒の時刻（並べ替え用）＋ 48 ビットの乱数にする（お客様には見せないので長さは問わない）。"""
+    return "T" + format(int(time.time() * 1000), "X") + secrets.token_hex(6).upper()
 
 
 def escape(s: Any) -> str:
@@ -346,29 +475,43 @@ FAQ_MIN, PRODUCT_MIN, KB_STRONG = 0.45, 0.5, 0.9
 
 # ============================================================
 # 業務データ（improvements #5：注文データをサーバー側に置く）
-#   デモ用のダミー。実運用では店舗システムと連携する。
+#   v6：注文は DB（orders.py の SqliteOrderRepo）から読む。engine は get() を持つ
+#   OrderRepo を受け取るだけで、DB には直接触れない。既定はデモ用データのメモリ版。
 #   email は本人確認（#5）用。注文番号だけでは他人の注文を見られないようにする。
 # ============================================================
 
-DEMO_ORDERS = {
-    "100001": {"email": "tanaka@example.com", "product": "PVC手袋 透明 M 1000枚", "amount": 4180,
-               "status": "発送済み", "logistics": "ヤマト運輸 4567-8901-2345",
-               "track": ["11/20 ご注文受付", "11/20 江東区倉庫より出荷", "11/21 配送センター到着", "11/22 配達中"]},
-    "100002": {"email": "li@example.com", "product": "ニトリル手袋 ブルー L 1000枚", "amount": 8140,
-               "status": "発送準備中", "logistics": "-",
-               "track": ["11/22 ご注文受付", "11/22 倉庫にて準備中"]},
-    "100003": {"email": "suzuki@example.com", "product": "平口ゴミ袋 45L 800枚", "amount": 4620,
-               "status": "配達完了", "logistics": "佐川急便 3344-5566-7788",
-               "track": ["11/15 ご注文受付", "11/16 発送", "11/18 配達完了"]},
-}
-
 # v3 #3：注文を扱う意図（本人確認済みの注文番号を受け取るハンドラ）と、メール確認の試行上限
-ORDER_INTENTS = ("order_query", "logistics", "refund")
+# v6：返金は有人対応へ引き継ぐため含めない
+ORDER_INTENTS = ("order_query", "logistics")
 MAX_EMAIL_TRIES = 3
+# v14：存在しない注文番号の上限。v14 からは、メールの不一致と合わせて会話全体で数える
+# （以前は注文照会をやり直すと 0 に戻った。bug-list S1）。
+MAX_ORDER_NO_TRIES = 3
+# 会話全体で数える失敗回数（スロット名 → engine が返す fails のキー）
+_FAIL_SLOTS = {"emailTries": "email", "orderNoTries": "orderNo"}
 
 
 def yen(n: Any) -> str:
     return "¥" + format(int(n), ",")
+
+
+def _with_fails(slots: dict, fails: dict) -> dict:
+    """会話全体の失敗回数をスロットに入れる（v14：注文照会をやり直しても回数が戻らないように）。"""
+    for slot, key in _FAIL_SLOTS.items():
+        n = max(int(slots.get(slot, 0)), fails.get(key, 0))
+        if n:
+            slots[slot] = n
+    return slots
+
+
+def _fails_of(slots: Optional[dict], fails: dict) -> dict:
+    """このターンの後の失敗回数。スロットを使わなかったターンは前の値のまま。"""
+    out = dict(fails)
+    for slot, key in _FAIL_SLOTS.items():
+        n = int((slots or {}).get(slot, 0))
+        if n > out.get(key, 0):
+            out[key] = n
+    return {k: v for k, v in out.items() if v}
 
 
 # ============================================================
@@ -378,11 +521,34 @@ def yen(n: Any) -> str:
 class Engine:
     """1 会話分の状態を持ち、1 ターンずつ処理する。状態はサーバー側（DB）に保存して復元する。"""
 
-    def __init__(self, kb: Knowledge, orders: Optional[dict] = None, *, demo_hints: bool = False):
+    def __init__(self, kb: Knowledge, orders: Optional["order_store.OrderRepo"] = None, *, demo_hints: bool = False):
         self.kb = kb
-        self.orders = orders if orders is not None else DEMO_ORDERS
+        self.orders = orders if orders is not None else order_store.MemoryOrderRepo(order_store.DEMO_ORDERS)
         # v2 #2：デモ・開発環境では本人確認のメールアドレスをヒント表示する（本番では False）。
         self.demo_hints = demo_hints
+
+    def _verify_blocked(self, lang: str) -> dict:
+        """失敗が上限に達した後の応答（本人確認・注文番号の確認とも同じ文言）。"""
+        return {"text": t(lang,
+                          f"ご本人確認ができませんでした。お手数ですが、{self._form_ref(lang)}からご連絡ください。",
+                          f"未能确认本人身份。请通过{self._form_ref(lang)}与我们联系。"),
+                "form": FORM_ORDER, "solved": False}
+
+    def _order_not_found(self, lang: str, slots: dict) -> dict:
+        """v14：存在しない注文番号はその場で伝え、再入力を求める（上限 MAX_ORDER_NO_TRIES 回）。"""
+        no = slots.pop("orderNo")
+        slots.pop("email", None)
+        slots["orderNoTries"] = slots.get("orderNoTries", 0) + 1
+        if slots["orderNoTries"] >= MAX_ORDER_NO_TRIES:
+            return {"text": t(lang,
+                              f"ご注文番号「{escape(no)}」が見つかりませんでした。お手数ですが、"
+                              f"{self._form_ref(lang)}からご連絡ください。",
+                              f"未找到订单号「{escape(no)}」。请通过{self._form_ref(lang)}与我们联系。"),
+                    "form": FORM_ORDER, "solved": False}
+        return self._ask_order_no(lang, slots,
+                                  f"ご注文番号「{escape(no)}」が見つかりませんでした。ご注文確認メールなどで番号をご確認のうえ、"
+                                  "もう一度ご入力ください。",
+                                  f"未找到订单号「{escape(no)}」。请通过订单确认邮件等核对订单号后重新输入。")
 
     def _ask_email(self, lang: str, order_no: str, slots: Optional[dict] = None) -> dict:
         """本人確認のためメールアドレスを求める。デモ時は対象のメールをヒント表示する。
@@ -391,21 +557,27 @@ class Engine:
         （他人の注文のメールアドレスを無制限に試せないようにする）。
         """
         if slots is not None and slots.get("emailTries", 0) >= MAX_EMAIL_TRIES:
-            return {"text": t(lang,
-                              "ご本人確認ができませんでした。お手数ですが「有人対応」とご入力いただくか、"
-                              "お問い合わせフォームからご連絡ください。",
-                              "未能确认本人身份。请输入「人工」或通过咨询表单与我们联系。"),
-                    "quick": ["有人対応"], "solved": False}
-        o = self.orders.get(order_no) or {}
+            return self._verify_blocked(lang)
         hint = ""
-        if self.demo_hints and o.get("email"):
-            hint = t(lang,
-                     f'<br><span class="muted">（デモ用：{escape(o["email"])}）</span>',
-                     f'<br><span class="muted">（演示用：{escape(o["email"])}）</span>')
-        return {"ask": "email",
-                "text": t(lang,
-                          "ご本人確認のため、ご注文時のメールアドレスをご入力ください。",
-                          "为确认本人身份，请输入下单时使用的邮箱地址。") + hint}
+        if self.demo_hints:
+            try:
+                o = self.orders.get(order_no) or {}
+            except Exception:  # noqa: BLE001  ヒント表示のためだけなので、読めなくても続ける
+                o = {}
+            if o.get("email"):
+                hint = t(lang,
+                         f'<br><span class="muted">（デモ用：{escape(o["email"])}）</span>',
+                         f'<br><span class="muted">（演示用：{escape(o["email"])}）</span>')
+        if slots is not None and slots.get("email"):
+            # v14：注文番号は存在する（存在しない番号はメールを求める前に伝える）ので、メールアドレスの不一致として伝える
+            text = t(lang,
+                     "メールアドレスがご注文時のものと一致しませんでした。ご注文時のメールアドレスを再度ご入力ください。",
+                     "邮箱地址与下单时使用的不一致。请重新输入下单时使用的邮箱地址。")
+        else:
+            text = t(lang,
+                     "ご本人確認のため、ご注文時のメールアドレスをご入力ください。",
+                     "为确认本人身份，请输入下单时使用的邮箱地址。")
+        return {"ask": "email", "text": text + hint}
 
     # ---- 返信部品 ----
     def _product_cards(self, products: list) -> str:
@@ -425,8 +597,12 @@ class Engine:
         return "".join(cards)
 
     def _order_card(self, no: str, o: dict) -> str:
+        items = o.get("items") or [{"name": o["product"], "qty": 1, "unit_price": o["amount"]}]
+        lines = "".join(
+            f'<div>{escape(i["name"])} × {int(i["qty"])}　<span class="muted">{yen(i["unit_price"] * i["qty"])}</span></div>'
+            for i in items)
         return (f'<div class="card"><div class="card-title">ご注文 {escape(no)}</div>'
-                f'<div>商品：{escape(o["product"])}</div><div>金額：{yen(o["amount"])}</div>'
+                f'<div>商品：</div>{lines}<div>合計：{yen(o["amount"])}</div>'
                 f'<div>状況：<span class="tag">{escape(o["status"])}</span></div></div>')
 
     def _track_card(self, no: str, o: dict) -> str:
@@ -437,35 +613,60 @@ class Engine:
         return (f'<div class="card"><div class="card-title">配送状況 · {escape(o["logistics"])}</div>'
                 f'<ul class="track">{items}</ul></div>')
 
-    def _not_found(self, lang: str, no: str) -> str:
-        return t(lang,
-                 f"ご注文番号 <b>{escape(no)}</b> が見つかりませんでした。番号をご確認のうえ再度ご入力ください。",
-                 f"未找到订单号 <b>{escape(no)}</b>。请确认后重新输入。")
+    def _order_error(self, lang: str) -> dict:
+        """注文データを読めなかった（DB の障害等）。「見つからない」とは言わずに有人対応を案内する。"""
+        return {"text": t(lang,
+                          "申し訳ございません。ただいま注文情報を確認できません。しばらくしてから再度お試しいただくか、"
+                          f"{self._form_ref(lang)}からご連絡ください。",
+                          f"抱歉，暂时无法查询订单信息。请稍后再试，或通过{self._form_ref(lang)}与我们联系。"),
+                "form": FORM_ORDER, "solved": False}
 
     # ---- 本人確認（#5） ----
-    def _lookup_order(self, no: str, slots: dict, verified=frozenset()) -> tuple[Optional[dict], Optional[str]]:
-        """注文を返す。本人確認が未完了なら (None, 'verify') を返す。"""
-        o = self.orders.get(no)
+    def _lookup_order(self, no: str, slots: dict, verified=frozenset(),
+                      member=None) -> tuple[Optional[dict], Optional[str]]:
+        """注文を返す。本人確認が未完了なら (None, 'verify')、存在しなければ (None, 'notfound')、
+        読み取り失敗なら (None, 'error')。
+
+        v19：会員（member）は、その会員の注文ならメールアドレスを聞かずに返す。会員の注文でなければ
+        （別のアドレスで非会員として購入した等）、非会員と同じくメールアドレスで確かめる。
+
+        v14：存在しない注文番号はその場でお客様に伝える（v6 では存在する番号と同じくメールを求めていたが、
+        番号の打ち間違いに気づけなかった）。番号の有無は分かるようになるが、注文の中身は本人確認なしでは見せない。
+        存在しない番号は会話全体で MAX_ORDER_NO_TRIES 回、メールの不一致は MAX_EMAIL_TRIES 回まで。
+        """
+        if member is not None:
+            try:
+                mo = member.get_order(no)
+            except Exception:  # noqa: BLE001  EC サイトの障害等
+                return None, "error"
+            if mo:
+                return mo, None
+        try:
+            o = self.orders.get(no)
+        except Exception:  # noqa: BLE001  DB の障害等。「見つからない」とは区別する
+            return None, "error"
         if not o:
-            return None, "not_found"
-        # email を持つ注文は本人確認を必須にする（#5）。
-        # v3 #3：この会話で既に本人確認できた注文は、再度メールアドレスを求めない。
-        if o.get("email") and no not in verified:
-            given = (slots.get("email") or "").strip().lower()
-            if given != o["email"].lower():
-                return None, "verify"
+            return None, "notfound"
+        # 本人確認を必須にする（#5）。v3 #3：この会話で既に本人確認できた注文は、再度求めない。
+        if no not in verified and not order_store.email_matches(o, slots.get("email")):
+            return None, "verify"
         return o, None
 
     # ---- メイン ----
-    def handle(self, text: str, pending: Optional[dict] = None, verified=None) -> dict:
-        """1 ターン処理する。verified：この会話で本人確認済みの注文番号（v3 #3）。"""
+    def handle(self, text: str, pending: Optional[dict] = None, verified=None,
+               fails: Optional[dict] = None, member=None) -> dict:
+        """1 ターン処理する。verified：この会話で本人確認済みの注文番号（v3 #3）。
+        fails：この会話での注文照会の失敗回数 {"email": n, "orderNo": n}（v14）。更新後の値を戻り値の fails で返す。
+        member：EC サイトにログイン中の会員（ecshop.MemberContext、v19）。非会員は None。
+        会員と非会員で違うのは注文照会・配送状況だけ。
+        """
         verified = frozenset(verified or ())
+        fails = {k: int(v) for k, v in (fails or {}).items() if k in _FAIL_SLOTS.values()}
         # 会話の言語はマルチターンで一貫させる（短い漢字のみの返信で揺れないように、
         # 継続中は最初に判定した言語を引き継ぐ）。
         lang = (pending or {}).get("lang") or detect_lang(text)
         trace: list[dict] = []
         t0 = time.perf_counter()
-        tickets: list[dict] = []
 
         senti = detect_sentiment(text)
         trace.append({"step": "感情分析",
@@ -474,83 +675,105 @@ class Engine:
         result = None
         intent_info = None
 
-        # ③ 要件：返品・不良・クレーム と 健康・お肌に関わる相談は AI に答えさせず、必ず有人対応へ引き継ぐ。
-        # v5 #1：スロット補完中も判定する（以前は補完中は一切判定せず、注文番号待ちや返金の確認中に
-        # 「肌荒れした」と言われても引き継がず、確認中の場合は AI に回答させていた）。
-        # 例外は返金理由の入力待ちだけ。理由の選択肢「品質不良」がクレーム語に一致するため。
-        forced = None if (pending or {}).get("need") == "reason" else self._forced_route(text)
-        if forced:
-            intent_info = {"id": "human", "type": "intent",
-                           "name": "返品・クレーム" if forced == "complaint" else "健康相談",
+        # v6：返金・注文照会以外の流れ（旧バージョンの返金フロー等）の継続状態は破棄する
+        if pending and pending.get("intent") not in ORDER_INTENTS:
+            pending = None
+
+        # ③ 要件：返品・不良・クレーム と 健康・お肌に関わる相談、v6 で返金の相談も、
+        # AI に答えさせず必ず有人対応へ引き継ぐ。
+        # v5 #1：スロット補完中も判定する（注文番号・メールアドレスの入力待ちでも引き継ぐ）。
+        forced = self._forced_route(text)
+        # v8：返品・返金の「規定の確認」で公式 FAQ に一致すれば、FAQ の原文で答える（AI には渡さない）
+        policy_faq = (self._policy_faq(text)
+                      if forced in ("complaint", "refund") and senti["label"] not in ("怒り", "ネガティブ") else None)
+        if policy_faq:
+            intent_info = {"id": "faq", "type": "faq", "name": "FAQ・" + policy_faq["q"], "faq": policy_faq,
+                           "confidence": 0.9, "hit": [policy_faq["category"]]}
+            trace.append({"step": "対応方針",
+                          "detail": _FORCED_DETAIL[forced] + "の規定の確認（申し出ではない）→ "
+                                    + ("店舗登録" if policy_faq.get("source") == "manual" else "公式")
+                                    + " FAQ の原文で回答"
+                                    "（AI は使わない・有人対応へは回さない）"})
+            result = self._kb_fallback(intent_info, lang)
+            result["text"] += t(lang,
+                                '<div class="muted">ご購入済みの商品の返品・返金・不良品のご相談は、「有人対応」から'
+                                "お問い合わせフォームにご注文番号とご状況をお送りください。</div>",
+                                '<div class="muted">已购商品的退货、退款或不良品咨询，请点击「有人対応」，'
+                                "通过咨询表单提交订单号和具体情况。</div>")
+            result["quick"] = ["有人対応"]   # v15：規定を聞いただけの方もいるので、フォームはすぐには出さない
+            pending = None
+        elif forced:
+            intent_info = {"id": "human", "type": "intent", "name": _FORCED_NAME[forced],
                            "confidence": 1.0, "hit": [forced]}
             trace.append({"step": "対応方針",
-                          "detail": ("返品・不良・クレーム" if forced == "complaint" else "健康・お肌の相談")
-                                    + " → AI では回答せず有人対応へ引き継ぎ（要件③）"})
+                          "detail": _FORCED_DETAIL[forced] + " → AI では回答せず有人対応へ引き継ぎ（要件③）"})
             result = self._h_escalate(text, lang, forced)
 
         # ---- マルチターン：前ターンで情報待ち ----
         if result is None and pending:
             need = pending.get("need")
-            slots = dict(pending.get("slots") or {})
+            slots = _with_fails(dict(pending.get("slots") or {}), fails)
             cls = self._classify(text)
             if cls["id"] == "human":
                 pending = None  # いつでも有人対応へ
             elif need == "orderNo":
-                no = extract_order_no(text, force=True)
+                no, bad = order_no_from_attempt(text, force=True)
                 if no:
                     slots["orderNo"] = no
+                elif bad:
+                    slots["badOrderNo"] = bad   # 桁数違い等 → 流れを外れずに再入力を求める
                 elif cls["id"] != "unknown":
                     pending = None  # 話題が変わった
             elif need == "email":
                 # v5 #8：「@」を含む入力だけをメールアドレスとして扱い、試行回数に数える。
                 # 別の質問（「送料はいくら？」等）は本人確認を抜けて通常どおり回答する。
                 # 識別できない入力は、回数に数えずにもう一度メールアドレスを求める。
-                if "@" in text:
-                    slots["email"] = text.strip()
+                # v6：番号だけの入力は注文番号の訂正として扱う（試行回数は引き継ぐ）。
+                has_at = "@" in _nfkc(text)            # 全角の「＠」も（bug B2）
+                new_no, bad = (None, None) if has_at else order_no_from_attempt(text)
+                if has_at:
+                    # bug B2：「メールは xx@example.com です」のように文中にあっても、アドレスの部分だけで照合する
+                    slots["email"] = extract_email(text) or text.strip()
                     slots["emailTries"] = slots.get("emailTries", 0) + 1   # v3 #3：試行回数
+                elif new_no:
+                    slots["orderNo"] = new_no
+                    slots.pop("email", None)
+                elif bad:
+                    # 注文番号を訂正しようとしたが 6 桁でない → 注文番号の再入力を求める
+                    slots.pop("orderNo", None)
+                    slots.pop("email", None)
+                    slots["badOrderNo"] = bad
                 elif cls["id"] != "unknown":
                     pending = None  # 話題が変わった
-            elif need == "reason":
-                # #9：理由は確認付き。未確定の入力が別意図なら離脱する
-                if cls["id"] in ("order_query", "logistics", "greeting", "thanks"):
-                    pending = None
-                else:
-                    slots["reason"] = text.strip()
-            elif need == "confirm":
-                # #9：実行前の確認。明示的な「はい」以外では実行しない。
-                if any(k in text for k in ("取消", "やめ", "キャンセル", "いいえ", "不要", "戻")):
-                    intent_info = {"id": pending["intent"], "type": "intent",
-                                   "name": next(i["name"] for i in INTENTS if i["id"] == pending["intent"]),
-                                   "confidence": 1.0, "hit": ["確認：取消"]}
-                    trace.append({"step": "確認", "detail": "お客様が取消を選択"})
-                    result = {"text": t(lang, "承知しました。手続きを取りやめました。", "好的，已取消本次操作。"),
-                              "solved": True, "_slots": slots}
-                    pending = None
-                elif any(k in text for k in ("申請", "确认", "確認", "はい", "ok", "OK", "お願い", "yes", "是")):
-                    slots["confirmed"] = True
-                else:
-                    pending = None  # 曖昧な返答 → 通常の意図認識に回す
             if pending and result is None:
                 intent_info = {"id": pending["intent"], "type": "intent",
                                "name": next(i["name"] for i in INTENTS if i["id"] == pending["intent"]),
                                "confidence": 1.0, "hit": ["会話の文脈"]}
                 trace.append({"step": "スロット補完", "detail": f"{intent_info['name']} · {slots}"})
-                result = self._dispatch(pending["intent"], text, slots, lang, trace, verified)
+                result = self._dispatch(pending["intent"], text, slots, lang, trace, verified, member)
                 result.setdefault("_slots", slots)
 
         # ---- 意図認識 ----
         if result is None:
-            intent_info = self._classify(text)
+            # 番号だけの入力（「100001」「1000001」等）は注文照会として扱う。
+            # 以前はナレッジ検索で商品（「1000枚」等）に一致し、AI に回されていた。
+            attempt_no, attempt_bad = order_no_from_attempt(text) if number_attempt(text) else (None, None)
+            if attempt_no or attempt_bad:
+                intent_info = {"id": "order_query", "type": "intent", "name": "注文照会",
+                               "confidence": 0.9, "hit": ["番号のみの入力"]}
+            else:
+                intent_info = self._classify(text)
             trace.append({"step": "意図認識",
                           "detail": f"{intent_info['name']}（信頼度 {round(intent_info['confidence'] * 100)}%）"
                                     + (f" 一致：{'、'.join(intent_info['hit'])}" if intent_info.get("hit") else "")})
 
             if senti["label"] == "怒り" and intent_info["id"] != "human":
-                trace.append({"step": "対応方針", "detail": "強いネガティブ感情 → お詫び＋有人対応を提案"})
+                trace.append({"step": "対応方針", "detail": "強いネガティブ感情 → お詫び＋お問い合わせフォームを案内"})
                 result = {"text": t(lang,
-                                    "ご不便をおかけし、誠に申し訳ございません 🙏 内容を記録いたしました。担当スタッフが優先して対応することも可能です。",
-                                    "给您带来不便，非常抱歉 🙏 已记录您的问题。也可以由人工优先为您处理。"),
-                          "quick": ["有人対応", "AI に引き続き質問する"]}
+                                    "ご不便をおかけし、誠に申し訳ございません 🙏 内容を記録いたしました。"
+                                    f"担当者へのご連絡は{self._form_ref(lang)}から承ります。",
+                                    f"给您带来不便，非常抱歉 🙏 已记录您的问题。如需联系工作人员，请通过{self._form_ref(lang)}提交。"),
+                          "form": FORM_HUMAN, "quick": ["AI に引き続き質問する"]}
             elif intent_info["type"] in ("faq", "product"):
                 what = (f"FAQ「{intent_info['faq']['q']}」" if intent_info["type"] == "faq"
                         else f"商品 {len(intent_info['products'])} 件")
@@ -558,19 +781,33 @@ class Engine:
                 # AI 接続時は agent.py が回答。ここでは need_llm を立て、兜底 HTML も用意する。
                 result = self._kb_fallback(intent_info, lang)
                 result["need_llm"] = True
-            elif intent_info["id"] in ("greeting", "thanks", "order_query", "logistics", "refund", "human"):
-                slots = {}
-                no = extract_order_no(text)
+            elif intent_info["id"] in ("greeting", "thanks", "order_query", "logistics", "human"):
+                slots = _with_fails({}, fails)
+                no = extract_order_no(text) or attempt_no
                 if no:
                     slots["orderNo"] = no
                     trace.append({"step": "エンティティ抽出", "detail": f"注文番号 = {no}"})
-                result = self._dispatch(intent_info["id"], text, slots, lang, trace, verified)
+                elif attempt_bad:
+                    slots["badOrderNo"] = attempt_bad
+                    trace.append({"step": "エンティティ抽出", "detail": f"注文番号の形式が不正 = {attempt_bad}"})
+                result = self._dispatch(intent_info["id"], text, slots, lang, trace, verified, member)
+            elif intent_info["id"] == "unknown" and is_unclear(text):
+                # v15.1：内容が読み取れない入力（「hh」等）は、フォームを出さず AI も呼ばずに再入力をお願いする
+                intent_info = {"id": "unclear", "type": "intent", "name": "内容不明", "confidence": 0.9,
+                               "hit": ["読み取れない入力"]}
+                trace.append({"step": "対応方針", "detail": "内容が読み取れない → もう一度入力をお願いする（フォーム・AI なし）"})
+                shop = escape(self.kb.brand.get("name") or "いいもの本舗")
+                result = {"text": t(lang,
+                                    f"「{shop}」カスタマーサポートです。お問い合わせ内容を確認できませんでしたので、"
+                                    "恐れ入りますが、ご用件をもう一度ご入力ください。",
+                                    f"这里是「{shop}」客服。未能确认您的咨询内容，麻烦您再输入一次您的需求。")}
             else:
                 trace.append({"step": "フォールバック", "detail": "ルールで識別できず → AI または定型文"})
                 result = {"text": t(lang,
-                                    "申し訳ございません。そのご質問にはまだお答えできません 🤔 別の言い方でお試しいただくか、「有人対応」とご入力ください。",
-                                    "抱歉，暂时无法回答这个问题 🤔 您可以换一种说法，或输入「人工」。"),
-                          "quick": ["送料はいくら？", "いつ発送されますか？", "食品に使える手袋は？", "有人対応"],
+                                    f"申し訳ございません。そのご質問にはまだお答えできません 🤔 別の言い方でお試しいただくか、{self._form_ref(lang)}からお問い合わせください。",
+                                    f"抱歉，暂时无法回答这个问题 🤔 您可以换一种说法，或通过{self._form_ref(lang)}咨询。"),
+                          "quick": ["送料はいくら？", "いつ発送されますか？", "食品に使える手袋は？"],
+                          "form": FORM_NO_ANSWER,
                           "need_llm": True}
 
         # ---- 継続状態（pending）の更新 ----
@@ -580,16 +817,14 @@ class Engine:
             intent_id = (pending or {}).get("intent") or (intent_info or {}).get("id")
             new_pending = {"intent": intent_id, "slots": slots, "need": result["ask"], "lang": lang}
 
-        # ---- チケット ----
-        for tk in result.get("tickets", []):
-            tickets.append(tk)
-        # 有人対応だがハンドラがチケットを作っていない場合のみ、ここで作る（二重作成を防ぐ）
-        if result.get("handover") and not result.get("tickets"):
-            tickets.append(self._make_ticket("有人対応", text))
+        # ---- お問い合わせフォーム（v15） ----
+        # チケットはここでは作らない。お客様がフォームを送信したときに main.py が作る。
+        form = result.get("form")
+        if result.get("handover") and not form:
+            form = FORM_HUMAN
 
         # 会話の途中（スロット補完で処理された）なら、その流れの分類を引き継ぐ
-        ctx_intent = (intent_info or {}).get("id") if "会話の文脈" in (intent_info or {}).get("hit", []) \
-            or "確認：取消" in (intent_info or {}).get("hit", []) else None
+        ctx_intent = (intent_info or {}).get("id") if "会話の文脈" in (intent_info or {}).get("hit", []) else None
         category = categorize(text, (intent_info or {}).get("id"), forced, ctx_intent)
         handling = handling_of(bool(result.get("handover")), new_pending)
         trace.append({"step": "完了", "detail": f"分類：{category} · 対応方式：{handling} · 処理時間 {round((time.perf_counter() - t0) * 1000)} ms"})
@@ -607,9 +842,10 @@ class Engine:
             "solved": bool(result.get("solved")),
             "handover": bool(result.get("handover")),
             "need_llm": bool(result.get("need_llm")),
-            "tickets": tickets,
+            "form": form,
             "pending": new_pending,
             "lang": lang,
+            "fails": _fails_of(result.get("_slots"), fails),
         }
 
     # ---- 意図分類 ----
@@ -617,7 +853,7 @@ class Engine:
         lower = text.lower()
         scored = []
         for it in INTENTS:
-            hit = [k for k in it["keywords"] if k.lower() in lower]
+            hit = [k for k in it["keywords"] if keyword_in(k, lower)]
             if hit:
                 scored.append({"type": "intent", "id": it["id"], "name": it["name"], "score": len(hit), "hit": hit})
         scored.sort(key=lambda x: x["score"], reverse=True)
@@ -651,12 +887,14 @@ class Engine:
 
     # ---- 業務処理の振り分け ----
     def _dispatch(self, intent_id: str, text: str, slots: dict, lang: str, trace: list,
-                  verified=frozenset()) -> dict:
+                  verified=frozenset(), member=None) -> dict:
         fn = getattr(self, f"_h_{intent_id}", None)
         if not fn:
             return {"text": t(lang, "承知しました。", "好的。"), "solved": False, "_slots": slots}
         if intent_id in ORDER_INTENTS:
-            out = fn(text, slots, lang, verified)
+            if member is not None:
+                trace.append({"step": "会員", "detail": f"ログイン中の会員（{member.id}）→ 会員の注文はメール確認なし"})
+            out = fn(text, slots, lang, verified, member)
         else:
             out = fn(text, slots, lang)
         out["_slots"] = slots
@@ -676,32 +914,93 @@ class Engine:
                           "感谢您的咨询，随时欢迎再来！😊"),
                 "solved": True}
 
-    def _h_order_query(self, text, slots, lang, verified=frozenset()):
-        if not slots.get("orderNo"):
-            # デモ用の注文番号は、メールアドレスのヒントと同じく demo_hints（開発・デモ環境）のときだけ表示する
-            hint = t(lang, '<br><span class="muted">（デモ用：100001 / 100002 / 100003）</span>',
-                     '<br><span class="muted">（演示用：100001 / 100002 / 100003）</span>') if self.demo_hints else ""
+    def _ask_order_no(self, lang: str, slots: dict, ja: str, zh: str) -> dict:
+        """注文番号を求める。直前の入力が番号らしいが 6 桁でなければ、そのことを伝えて再入力を求める。"""
+        bad = slots.pop("badOrderNo", None)
+        if bad:
+            shown = escape(bad[:20])
+            text = t(lang,
+                     f"ご入力の番号「{shown}」は {len(bad)} 桁です。ご注文番号は 6 桁の数字です。"
+                     "ご確認のうえ、もう一度ご入力ください。",
+                     f"您输入的号码「{shown}」是 {len(bad)} 位。订单号为 6 位数字，请确认后重新输入。")
+        else:
+            text = t(lang, ja, zh)
+        # デモ用の注文番号は、メールアドレスのヒントと同じく demo_hints（開発・デモ環境）のときだけ表示する
+        nos = " / ".join(order_store.DEMO_ORDER_NOS)
+        hint = t(lang, f'<br><span class="muted">（デモ用：{nos}）</span>',
+                 f'<br><span class="muted">（演示用：{nos}）</span>') if self.demo_hints else ""
+        return {"ask": "orderNo", "text": text + hint}
+
+    def _member_orders(self, lang: str, member) -> dict:
+        """v19：会員の「最近のご注文」を並べ、ボタン（「注文 100001」）で選んでもらう。"""
+        try:
+            recent = member.recent_orders()
+        except Exception:  # noqa: BLE001  EC サイトの障害等
+            return self._order_error(lang)
+        if not recent:
             return {"ask": "orderNo",
-                    "text": t(lang, "かしこまりました。6 桁のご注文番号をご入力ください。",
-                              "好的，请输入 6 位订单号。") + hint}
-        o, err = self._lookup_order(slots["orderNo"], slots, verified)
-        if err == "not_found":
-            return {"ask": "orderNo", "text": self._not_found(lang, slots["orderNo"])}
+                    "text": t(lang,
+                              "会員さまのご注文履歴が見つかりませんでした。ゲストとしてご購入の場合は、6 桁のご注文番号をご入力ください。",
+                              "未找到您的会员订单记录。如果是以游客身份购买的，请输入 6 位订单号。")}
+        rows = "".join(
+            f'<div class="order-row"><b>{escape(o["order_no"])}</b>　<span class="muted">{escape(o.get("ordered") or "")}</span>　'
+            f'<span class="tag">{escape(o["status"])}</span><br><span class="muted">{escape(o["product"])}</span></div>'
+            for o in recent)
+        card = (f'<div class="card"><div class="card-title">{t(lang, "最近のご注文", "最近的订单")}</div>{rows}</div>')
+        return {"ask": "orderNo",
+                "text": t(lang, "どのご注文をお調べしますか？ 下のボタンから選ぶか、ご注文番号をご入力ください。",
+                          "要查询哪个订单？请点击下方按钮，或输入订单号。") + card,
+                "quick": [f"注文 {o['order_no']}" for o in recent]}
+
+    def _not_member_order(self, lang: str, slots: dict, member) -> dict:
+        """本人確認が必要（メールアドレス）。v19：会員なら、会員の注文には無かったことを先に伝える。"""
+        out = self._ask_email(lang, slots["orderNo"], slots)
+        if member is not None and out.get("ask") == "email" and not slots.get("email"):
+            out["text"] = t(lang,
+                            f"ご注文 {escape(slots['orderNo'])} は、ログイン中の会員さまのご注文には見つかりませんでした。"
+                            "ゲストとしてご購入の場合は、",
+                            f"订单 {escape(slots['orderNo'])} 不在您当前登录的会员订单中。如果是以游客身份购买的，") + out["text"]
+        return out
+
+    def _h_order_query(self, text, slots, lang, verified=frozenset(), member=None):
+        if not slots.get("orderNo") and member is not None and not slots.get("badOrderNo"):
+            return self._member_orders(lang, member)
+        if not slots.get("orderNo"):
+            return self._ask_order_no(lang, slots, "かしこまりました。6 桁のご注文番号をご入力ください。",
+                                      "好的，请输入 6 位订单号。")
+        if slots.get("orderNoTries", 0) >= MAX_ORDER_NO_TRIES:
+            return self._verify_blocked(lang)
+        o, err = self._lookup_order(slots["orderNo"], slots, verified, member)
+        if err == "error":
+            return self._order_error(lang)
+        if err == "notfound":
+            return self._order_not_found(lang, slots)
         if err == "verify":
-            return self._ask_email(lang, slots["orderNo"], slots)
+            return self._not_member_order(lang, slots, member)
         return {"text": t(lang, "ご注文内容は以下のとおりです。", "您的订单信息如下。") + self._order_card(slots["orderNo"], o),
                 "solved": True}
 
-    def _h_logistics(self, text, slots, lang, verified=frozenset()):
+    def _h_logistics(self, text, slots, lang, verified=frozenset(), member=None):
+        if not slots.get("orderNo") and member is not None and not slots.get("badOrderNo"):
+            return self._member_orders(lang, member)
         if not slots.get("orderNo"):
-            return {"ask": "orderNo",
-                    "text": t(lang, "配送状況をお調べします。ご注文番号をご入力ください。", "我来帮您查询配送状况，请输入订单号。")}
-        o, err = self._lookup_order(slots["orderNo"], slots, verified)
-        if err == "not_found":
-            return {"ask": "orderNo", "text": self._not_found(lang, slots["orderNo"])}
+            return self._ask_order_no(lang, slots, "配送状況をお調べします。6 桁のご注文番号をご入力ください。",
+                                      "我来帮您查询配送状况，请输入 6 位订单号。")
+        if slots.get("orderNoTries", 0) >= MAX_ORDER_NO_TRIES:
+            return self._verify_blocked(lang)
+        o, err = self._lookup_order(slots["orderNo"], slots, verified, member)
+        if err == "error":
+            return self._order_error(lang)
+        if err == "notfound":
+            return self._order_not_found(lang, slots)
         if err == "verify":
-            return self._ask_email(lang, slots["orderNo"], slots)
-        if o["status"] == "発送準備中":
+            return self._not_member_order(lang, slots, member)
+        if o["status"] == order_store.STATUS_CANCELLED:
+            return {"text": t(lang,
+                              f"ご注文 {escape(slots['orderNo'])} はキャンセル済みのため、発送はございません。",
+                              f"订单 {escape(slots['orderNo'])} 已取消，不会发货。"),
+                    "solved": True}
+        if o["status"] in (order_store.STATUS_RECEIVED, order_store.STATUS_PREPARING):
             return {"text": t(lang,
                               f"ご注文 {escape(slots['orderNo'])} は現在、倉庫にて発送準備中です。在庫品は平日 11 時までのご注文で当日発送し、発送後に追跡番号をお知らせします。",
                               f"订单 {escape(slots['orderNo'])} 正在仓库备货中。库存商品在工作日 11 点前下单当天发货，发货后会通知追踪号。"),
@@ -709,96 +1008,81 @@ class Engine:
         return {"text": t(lang, "最新の配送状況は以下のとおりです。", "最新配送状况如下。") + self._track_card(slots["orderNo"], o),
                 "solved": True}
 
-    def _h_refund(self, text, slots, lang, verified=frozenset()):
-        if not slots.get("orderNo"):
-            return {"ask": "orderNo", "text": t(lang, "返金のお手続きを承ります。対象のご注文番号をご入力ください。", "我来帮您办理退款，请输入对应的订单号。")}
-        o, err = self._lookup_order(slots["orderNo"], slots, verified)
-        if err == "not_found":
-            return {"ask": "orderNo", "text": self._not_found(lang, slots["orderNo"])}
-        if err == "verify":
-            return self._ask_email(lang, slots["orderNo"], slots)
-        if not slots.get("reason"):
-            reasons = REFUND_REASONS if lang != "zh" else [REFUND_REASONS_ZH[r] for r in REFUND_REASONS]
-            return {"ask": "reason",
-                    "text": t(lang, f"ご注文「{escape(o['product'])}」ですね。返金の理由をお選びください。",
-                              f"是订单「{escape(o['product'])}」对吧。请选择退款原因。"),
-                    "quick": reasons}
-        # #9：確認ステップ。confirmed が無ければ確認を求める
-        if not slots.get("confirmed"):
-            return {"ask": "confirm",
-                    "text": t(lang,
-                              f"以下の内容で返金を申請します。よろしいですか？<div class=\"card\"><div>ご注文：{escape(slots['orderNo'])}（{escape(o['product'])}）</div><div>金額：{yen(o['amount'])}</div><div>理由：{escape(slots['reason'])}</div></div>",
-                              f"将按以下内容申请退款，确认吗？<div class=\"card\"><div>订单：{escape(slots['orderNo'])}（{escape(o['product'])}）</div><div>金额：{yen(o['amount'])}</div><div>原因：{escape(slots['reason'])}</div></div>"),
-                    "quick": [t(lang, "申請する", "确认申请"), t(lang, "やめる", "取消")]}
-        tk = self._make_ticket("返金申請", f"注文 {slots['orderNo']}／理由：{slots['reason']}")
-        return {"text": t(lang, "返金申請を受け付けました ✅", "已受理退款申请 ✅")
-                + f'<div class="card"><div class="card-title">受付番号 {escape(tk["id"])}</div>'
-                  f'<div>ご注文：{escape(slots["orderNo"])}（{escape(o["product"])}）</div>'
-                  f'<div>金額：{yen(o["amount"])}</div><div>理由：{escape(slots["reason"])}</div>'
-                  + t(lang, "<div>担当者が内容を確認のうえ、ご連絡いたします。</div>", "<div>工作人员确认后会与您联系。</div>") + "</div>",
-                "solved": True, "tickets": [tk]}
+    @staticmethod
+    def _form_ref(lang: str) -> str:
+        """回答の下に表示するお問い合わせフォームを指す語（v15：外部のフォームへのリンクはやめ、チャット内のフォームにした）。"""
+        return t(lang, "下のお問い合わせフォーム", "下方的咨询表单")
 
     def _h_human(self, text, slots, lang):
-        b = self.kb.brand
-        tk = self._make_ticket("有人対応", text)
-        # #6：架空の待ち人数・待ち時間を表示しない。如実に案内する。
+        # v7：チャットでの有人対応（オンライン応対）・受付番号の表示は行わない。
+        # v15：チャット内のフォームを出す。チケットはお客様がフォームを送信したときに作る。
         return {"text": t(lang,
-                          f"有人対応の受付を作成しました（受付番号 {escape(tk['id'])}）。"
-                          f"<br><span class=\"muted\">{escape(b.get('workHours',''))}。"
-                          f"担当者が順番に対応し、<a href=\"{escape(b.get('contact',''))}\" target=\"_blank\" rel=\"noopener\">お問い合わせフォーム</a>"
-                          f"または {escape(b.get('email',''))} からご連絡します。</span>",
-                          f"已为您创建人工受理（受理号 {escape(tk['id'])}）。"
-                          f"<br><span class=\"muted\">{escape(b.get('workHours',''))}。"
-                          f"工作人员会按顺序处理，并通过<a href=\"{escape(b.get('contact',''))}\" target=\"_blank\" rel=\"noopener\">咨询表单</a>"
-                          f"或 {escape(b.get('email',''))} 与您联系。</span>"),
-                "handover": True, "tickets": [tk], "_slots": slots}
+                          f"担当者へのご相談は、{self._form_ref(lang)}で承っております。"
+                          "ご用件をお送りいただければ、担当者が内容を確認のうえ、このチャットでご回答いたします。",
+                          f"人工咨询通过{self._form_ref(lang)}受理。提交后，工作人员确认内容后会在此聊天中回复您。"),
+                "handover": True, "form": FORM_HUMAN, "_slots": slots}
 
     # ---- ナレッジ兜底 HTML（AI 未接続時に使う） ----
     def _kb_fallback(self, intent_info: dict, lang: str) -> dict:
         if intent_info["type"] == "faq":
             f = intent_info["faq"]
             ans = escape(f["a"]).replace("\n", "<br>")
+            # v9：管理画面で登録・差し替えた FAQ は「店舗登録」と表示する（公式サイトの原文と区別する）
+            src = (t(lang, "店舗登録の FAQ より", "来自店铺登记的 FAQ") if f.get("source") == "manual"
+                   else t(lang, "公式サイト FAQ より", "来自官网 FAQ"))
             return {"text": f'<div class="kb-q">Q：{escape(f["q"])}</div>{ans}'
-                            f'<div class="kb-src">📖 {t(lang, "公式サイト FAQ より", "来自官网 FAQ")} · {escape(f["category"])}</div>',
-                    "solved": True, "source": "faq"}
+                            f'<div class="kb-src">📖 {src}{" · " + escape(f["category"]) if f.get("category") else ""}</div>',
+                    "solved": True}
         return {"text": t(lang, "以下の商品が見つかりました。", "为您找到以下商品。") + self._product_cards(intent_info["products"]),
-                "solved": True, "source": "faq"}
+                "solved": True}
 
     # ---- ③ 要件：強制的に有人対応へ引き継ぐ判定と、分類 ----
     def _forced_route(self, text: str) -> Optional[str]:
-        """AI に答えさせず有人対応へ引き継ぐべき相談か判定する。'health' / 'complaint' / None。"""
+        """AI に答えさせず有人対応へ引き継ぐべき相談か判定する。'health' / 'complaint' / 'refund' / None。
+
+        不良品の返金（「不良品なので返金して」）は返品・クレームとして扱う。"""
         if any(w in text for w in HEALTH_WORDS):
             return "health"
         if any(w in text for w in COMPLAINT_WORDS):
             return "complaint"
+        if any(w in text for w in REFUND_WORDS):
+            return "refund"
         return None
 
+    def _policy_faq(self, text: str) -> Optional[dict]:
+        """返品・返金の規定を確認する質問に一致する公式 FAQ（v8）。無ければ None（従来どおり有人対応）。
+
+        一致した FAQ 自体が返品・返金・キャンセル等の話題でなければ使わない（無関係な FAQ で答えない）。"""
+        if not is_policy_question(text):
+            return None
+        kb = self.kb.search(text)
+        f = kb["faq"]
+        if not f or kb["faq_score"] < FAQ_MIN:
+            return None
+        body = f.get("category", "") + f["q"] + f["a"]
+        if not any(w in body for w in ("返品", "交換", "返金", "不良", "破損", "キャンセル")):
+            return None
+        return f
+
     def _h_escalate(self, text: str, lang: str, kind: str) -> dict:
-        b = self.kb.brand
-        reason = "健康相談" if kind == "health" else "返品・クレーム"
-        tk = self._make_ticket(reason, text)
-        if kind == "health":
+        # v7：お問い合わせフォームだけを案内する（受付番号・メールアドレス・オンライン応対の案内はしない）。
+        form = self._form_ref(lang)
+        if kind == "refund":
             body = t(lang,
-                     "お肌や健康に関わるご相談は、安全のため担当者が直接うけたまわります。担当者におつなぎしますので、症状やご使用状況をお聞かせください。",
-                     "涉及皮肤或健康的咨询，为安全起见将由人工专员直接处理。正在为您转接人工，请告知症状和使用情况。")
+                     f"返金のご相談はチャットでは承っておりません。お手数ですが、{form}からご注文番号とご相談内容をお送りください。"
+                     "担当者がご注文内容を確認のうえ、ご返信いたします。",
+                     f"聊天中无法办理退款。请通过{form}提交订单号和咨询内容，工作人员确认订单后会回复您。")
+        elif kind == "health":
+            body = t(lang,
+                     "お肌や健康に関わるご相談は、安全のため担当者が個別に対応いたします。"
+                     f"お手数ですが、{form}から症状やご使用状況をお知らせください。",
+                     f"涉及皮肤或健康的咨询，为安全起见将由工作人员单独处理。请通过{form}告知症状和使用情况。")
         else:
             body = t(lang,
-                     "返品・不良品・クレームにつきましては、担当者が内容を確認のうえ個別に対応いたします。担当者におつなぎします。",
-                     "关于退货、不良品及投诉，将由人工专员确认后单独处理，正在为您转接人工。")
-        foot = t(lang,
-                 f'<br><span class="muted">{escape(b.get("workHours", ""))}。'
-                 f'<a href="{escape(b.get("contact", ""))}" target="_blank" rel="noopener">お問い合わせフォーム</a>'
-                 f'または {escape(b.get("email", ""))} でも承ります（受付番号 {escape(tk["id"])}）。</span>',
-                 f'<br><span class="muted">{escape(b.get("workHours", ""))}。'
-                 f'也可通过<a href="{escape(b.get("contact", ""))}" target="_blank" rel="noopener">咨询表单</a>'
-                 f'或 {escape(b.get("email", ""))} 联系（受理号 {escape(tk["id"])}）。</span>')
-        return {"text": body + foot, "handover": True, "tickets": [tk], "_slots": {}}
-
-
-    @staticmethod
-    def _make_ticket(reason: str, text: str) -> dict:
-        tid = "T" + format(int(time.time() * 1000), "X") + format(int(time.time_ns() % 46656), "X")
-        return {"id": tid, "reason": reason, "detail": text[:1000]}
+                     "返品・不良品・クレームにつきましては、担当者が内容を確認のうえ個別に対応いたします。"
+                     f"お手数ですが、{form}からご注文番号とご状況をお送りください。",
+                     f"关于退货、不良品及投诉，将由工作人员确认后单独处理。请通过{form}提交订单号和具体情况。")
+        return {"text": body, "handover": True, "form": _FORCED_NAME[kind], "_slots": {}}
 
 
 # ============================================================
@@ -806,8 +1090,7 @@ class Engine:
 # ============================================================
 
 _DEFAULT_BRAND = {
-    "name": "いいもの本舗", "botName": "AIサポート", "workHours": "有人対応 平日 9:00〜18:00",
-    "contact": "https://iimono.co.jp/contact", "email": "iimono@better-tech.co.jp",
+    "name": "いいもの本舗", "botName": "AIサポート",
 }
 
 # synonyms は js/knowledge.js から移植（検索精度のため）
@@ -818,7 +1101,7 @@ _DEFAULT_SYNONYMS = {
     "インボイス": "適格請求書 登録番号", "レシート": "領収書", "見積もり": "見積", "後払": "後払い 掛け払い",
     "振込": "銀行振込", "月締め": "掛け払い 月締め請求", "まとめ買い": "大口注文", "大量": "大口注文", "業務用": "大口注文",
     "最低": "最小ロット", "何枚から": "最小ロット", "何箱から": "最小ロット", "グローブ": "手袋",
-    "料理": "調理 食品", "飲食": "食品", "介護": "介護", "違う": "違い", "比較": "違い",
+    "料理": "調理 食品", "飲食": "食品", "違う": "違い", "比較": "違い",
     "运费": "送料", "邮费": "送料", "包邮": "送料無料", "免运费": "送料無料",
     "发货": "発送", "出货": "発送", "多久": "いつ どのくらい", "几天": "いつ どのくらい", "什么时候": "いつ",
     "到货": "届き", "送到": "届き", "快递公司": "配送会社", "快递": "配送", "单号": "追跡番号", "追踪": "追跡番号",

@@ -26,29 +26,109 @@ from typing import Optional
 
 import anthropic
 
+import llm_usage
+
 # 既定は Haiku 5.5。複雑な質問だけ上位モデルに回したい場合は MODEL を "claude-opus-5-5" に。
 MODEL = "claude-haiku-5-5"
 MODEL_SIMPLE = "claude-haiku-5-5"
 
+
+def model_for(simple: bool) -> str:
+    """FAQ に一致した質問（simple）は MODEL_SIMPLE、それ以外は MODEL（#14。分けるかどうかは TODO #51）。"""
+    return MODEL_SIMPLE if simple else MODEL
+
 REFUSAL_REPLY = ("申し訳ございません。このご質問にはお答えできません。"
-                 "「有人対応」とご入力いただくと担当スタッフにおつなぎします。")
+                 "お手数ですが、下のお問い合わせフォームからご連絡ください。")
+
+# v15：AI が答えられない（ナレッジに根拠が無い）ときに回答の先頭に書かせる印。
+# 表示前に取り除き、回答の下にお問い合わせフォームを出す（build_system_prompt の回答ルール）。
+NO_ANSWER_MARK = "[[NO_ANSWER]]"
+
+
+def split_no_answer(raw: str) -> tuple[str, bool]:
+    """回答から NO_ANSWER_MARK を取り除く。(本文, 答えられなかったか) を返す。
+
+    指示は「先頭に書く」だが、モデルが末尾や途中に書くことがあるため、どこにあっても取り除いて印として扱う。"""
+    if NO_ANSWER_MARK not in raw:
+        return raw, False
+    return raw.replace(NO_ANSWER_MARK, "").strip(), True
+
+
+def _mark_prefix_len(s: str) -> int:
+    """s の末尾が NO_ANSWER_MARK の書き出し（途中まで）になっている長さ。"""
+    for k in range(min(len(s), len(NO_ANSWER_MARK) - 1), 0, -1):
+        if s.endswith(NO_ANSWER_MARK[:k]):
+            return k
+    return 0
+
+
+def strip_no_answer_stream(chunks, info: Optional[dict] = None):
+    """ストリーミングの回答から NO_ANSWER_MARK を取り除いて流す（印がお客様の画面に一瞬でも出ないように）。
+
+    印は先頭・末尾・途中のどこにあっても取り除く。印の書き出しに見える末尾は、印かどうか決まるまで溜めておく。
+    info["no_answer"] に結果を設定する。"""
+    buf = ""
+    started = False                        # 本文を流し始めたか（先頭の空白・改行は流さない）
+    found = False
+    for chunk in chunks:
+        buf += chunk
+        if NO_ANSWER_MARK in buf:
+            found = True
+            buf = buf.replace(NO_ANSWER_MARK, "")
+        if not started:
+            buf = buf.lstrip()
+        k = _mark_prefix_len(buf)
+        out, buf = (buf[:-k], buf[-k:]) if k else (buf, "")
+        if out:
+            started = True
+            yield out
+    if info is not None:
+        info["no_answer"] = found
+    if buf:
+        yield buf                          # 印の途中に見える短い末尾（「[」だけ等）はそのまま流す
 
 
 # ============================================================
 # LLM 出力の無害化（improvements #1）
 # ============================================================
 
-_URL = re.compile(r"https?://[^\s<）)」]+")
+# bug B3：URL は ASCII の文字だけ（日本語の文が続いても、そこで終わる）。「(」「)」「[」「]」は含めない。
+_URL_CHARS = r"[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]"
+# bug B4：Markdown のリンク [文字](https://...) と、むき出しの URL。escape 後の文字列に適用する
+_LINK = re.compile(rf"\[([^\]\n]{{1,200}})\]\((https?://{_URL_CHARS}+)\)|(https?://{_URL_CHARS}+)")
+_URL_TRAIL = ".,;:!?'"          # 文末の句読点は URL に含めない
+
+
+def _a(url: str, label: str) -> str:
+    return f'<a href="{url}" target="_blank" rel="noopener">{label}</a>'
+
+
+def _link(m: re.Match) -> str:
+    if m.group(2):
+        return _a(m.group(2), m.group(1))
+    url = m.group(3)
+    tail = ""
+    while url and url[-1] in _URL_TRAIL:
+        url, tail = url[:-1], url[-1] + tail
+    return _a(url, url) + tail
+
+
+def response_text(resp) -> tuple[str, bool]:
+    """Messages API の応答から (本文, 回答拒否か) を取り出す。拒否なら定型文（v5 #6）。
+    非ストリーミングの回答（Agent.reply）と管理画面の AI 呼び出し（main.call_claude）で共用する。"""
+    if getattr(resp, "stop_reason", None) == "refusal":
+        return REFUSAL_REPLY, True
+    return "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip(), False
 
 
 def render_llm_text(text: str) -> str:
     """Claude の出力（プレーンテキスト／Markdown 風）を安全な HTML に変換する。
 
-    まず全体を escape し、その後に限定的な装飾（リンク・太字・改行）だけを許可する。
-    これにより、モデルが生の HTML を出しても実行されない。
+    まず全体を escape し、その後に限定的な装飾（リンク・太字・見出し・改行）だけを許可する。
+    これにより、モデルが生の HTML を出しても実行されない。リンクは http/https だけ。
     """
     s = html.escape(text, quote=True)
-    s = _URL.sub(lambda m: f'<a href="{m.group(0)}" target="_blank" rel="noopener">{m.group(0)}</a>', s)
+    s = _LINK.sub(_link, s)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
     s = re.sub(r"^#{1,4}\s*(.+)$", r"<b>\1</b>", s, flags=re.M)
     s = s.replace("\n", "<br>")
@@ -76,49 +156,47 @@ def trim_history(history: list[dict], limit: int = HISTORY_MAX_MESSAGES) -> list
 # ============================================================
 
 class Agent:
-    def __init__(self, client: anthropic.Anthropic, system_prompt: str, engine, *, simple: bool = False):
+    def __init__(self, client: anthropic.Anthropic, system_prompt: str, *, simple: bool = False):
         self.client = client
         self.system_prompt = system_prompt
-        self.engine = engine
-        self.model = MODEL_SIMPLE if simple else MODEL
+        self.model = model_for(simple)
 
-    def _system(self):
-        # ナレッジベースを system に入れ、プロンプトキャッシュを有効化する
-        return [{"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}]
+    def _params(self, history: list[dict]) -> dict:
+        """reply と stream_reply で共通の呼び出しパラメータ。"""
+        return {
+            "model": self.model,
+            "max_tokens": 1024,
+            # ナレッジベースを system に入れ、プロンプトキャッシュを有効化する
+            "system": [{"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}],
+            "messages": trim_history(history),
+            "output_config": {"effort": "low"},
+        }
 
     def reply(self, history: list[dict]) -> dict:
-        """非ストリーミングで 1 ターン回答する。Returns: {text(HTML), raw, trace, model, refusal}。
+        """非ストリーミングで 1 ターン回答する。
 
+        Returns: {text(HTML), raw, trace, model, refusal, truncated, usage}
         v5 #6：refusal（回答拒否）を返し、呼び出し側が「解決」に数えないようにする。
+        v12：truncated（max_tokens で途中で切れた）も「解決」に数えない。usage はトークン数（llm_usage.usage_dict）。
         """
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=1024,
-            system=self._system(),
-            messages=trim_history(history),
-            output_config={"effort": "low"},
-        )
-        refusal = getattr(resp, "stop_reason", None) == "refusal"
-        if refusal:
-            raw = REFUSAL_REPLY
-        else:
-            raw = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
+        resp = self.client.messages.create(**self._params(history))
+        raw, refusal = response_text(resp)
+        raw, no_answer = split_no_answer(raw)          # v15
+        truncated = getattr(resp, "stop_reason", None) == "max_tokens"
         trace = [{"step": "AI モデル", "detail": f"{self.model} が回答（ナレッジ付き）"
-                  + ("・回答拒否" if refusal else "")}]
-        return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal}
+                  + ("・回答拒否" if refusal else "") + ("・ナレッジに無く回答できず" if no_answer else "")
+                  + ("・文字数の上限で途中まで" if truncated else "")}]
+        return {"text": render_llm_text(raw), "raw": raw, "trace": trace, "model": self.model, "refusal": refusal,
+                "no_answer": no_answer, "truncated": truncated,
+                "usage": llm_usage.usage_dict(getattr(resp, "usage", None))}
 
     def stream_reply(self, history: list[dict], info: Optional[dict] = None):
         """回答をトークン単位で yield する（improvements #13）。
 
         v5 #6：info を渡すと、終了後に info["refusal"]（回答拒否だったか）を設定する。
+        v12：info["truncated"]（max_tokens で切れたか）と info["usage"]（トークン数）も設定する。
         """
-        with self.client.messages.stream(
-            model=self.model,
-            max_tokens=1024,
-            system=self._system(),
-            messages=trim_history(history),
-            output_config={"effort": "low"},
-        ) as stream:
+        with self.client.messages.stream(**self._params(history)) as stream:
             for text in stream.text_stream:
                 if text:
                     yield text
@@ -126,3 +204,5 @@ class Agent:
                 final = getattr(stream, "get_final_message", None)
                 msg = final() if final else None
                 info["refusal"] = getattr(msg, "stop_reason", None) == "refusal"
+                info["truncated"] = getattr(msg, "stop_reason", None) == "max_tokens"
+                info["usage"] = llm_usage.usage_dict(getattr(msg, "usage", None))

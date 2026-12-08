@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>チャットウィジェット 動作確認（ダミー EC サイト）</title>
+  <link rel="icon" type="image/png" href="/img/favicon-deer.png">
+  <link rel="stylesheet" href="/css/widget-demo.css">
+</head>
+<body>
+  <!--
+    開発環境だけで表示（/widget-demo）。EC サイトのページに widget.js を置いた状態を再現するダミーのページ。
+    EC サイトに置くのは、いちばん下の <script> の 1 行だけ（本番は https://<チャットのドメイン>/js/widget.js）。
+    リンクはすべてこのページ自身（?page=…）なので、ページを移動しても会話・開閉状態が続くことを確認できる。
+    v19：上部のバーで偽の EC-CUBE のログイン状態（ゲスト / デモ会員）を切り替える。widget.js の
+    data-member-token-url は EC-CUBE の会員トークン発行 URL の代わり（docs/member-requirements.md 第 0 節）。
+  -->
+  <!--DEMO_MEMBER_BAR-->
+  <div class="ec-top">5,000円以上のご注文で送料無料｜平日 14 時までのご注文は当日発送</div>
+  <header class="ec-head">
+    <a href="/widget-demo"><img src="/img/logo-iimono.png" alt="いいもの本舗"></a>
+    <form class="ec-search" action="/widget-demo">
+      <input name="q" placeholder="キーワードで探す（例：ニトリル手袋）" autocomplete="off"><button>検索</button>
+    </form>
+    <div class="ec-icons">
+      <a href="/widget-demo?page=login">👤<span class="txt"> <!--DEMO_LOGIN--></span></a>
+      <a href="/widget-demo?page=favorite">♡<span class="txt"> お気に入り</span></a>
+      <a href="/widget-demo?page=cart">🛒<span class="txt"> カート</span></a>
+    </div>
+  </header>
+  <nav class="ec-nav">
+    <a href="/widget-demo?category=pvc">PVC手袋</a>
+    <a href="/widget-demo?category=nitrile">ニトリル手袋</a>
+    <a href="/widget-demo?category=garbage">ゴミ袋</a>
+    <a href="/widget-demo?category=shopping">レジ袋</a>
+    <a href="/widget-demo?category=opp">OPP袋</a>
+    <a href="/widget-demo?category=hygiene">衛生用品</a>
+    <a href="/widget-demo?category=bulk">まとめ買い</a>
+  </nav>
+  <section class="ec-hero">
+    <h1>業務用消耗品を、まとめてお得に。</h1>
+    <p>手袋・ゴミ袋・衛生用品の通販｜法人・個人どちらも歓迎</p>
+  </section>
+  <div class="ec-sec">人気商品</div>
+  <div class="ec-grid">
+    <div class="ec-item"><a href="/widget-demo?item=1"><div class="ph ph-1">PVC手袋</div><div class="nm">PVC手袋 透明 S/M/L 100枚 粉なし 使い捨て手袋</div><div class="pr">￥440</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=2"><div class="ph ph-2">ニトリル手袋</div><div class="nm">【100枚】ニトリル手袋 ゴム手袋 S/M/L ブルー</div><div class="pr">￥891</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=3"><div class="ph ph-3">OPP袋</div><div class="nm">OPP袋 テープ付き 通気孔あり 500枚 透明 0.03mm</div><div class="pr">￥2,530 ～</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=4"><div class="ph ph-4">ゴミ袋</div><div class="nm">半透明 平口ゴミ袋 45L 40枚×20袋 合計800枚</div><div class="pr">￥4,620</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=5"><div class="ph ph-5">レジ袋</div><div class="nm">半透明 レジ袋 LLサイズ 50枚×28袋 合計1400枚</div><div class="pr">￥4,620</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=6"><div class="ph ph-6">レジ袋</div><div class="nm">半透明 レジ袋 Lサイズ 50枚×33袋 合計1650枚</div><div class="pr">￥4,620</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=7"><div class="ph ph-7">PVC手袋</div><div class="nm">PVC手袋 透明 S/M/L 1000枚 粉なし 業務用</div><div class="pr">￥4,180</div></a></div>
+    <div class="ec-item"><a href="/widget-demo?item=8"><div class="ph ph-8">レジ袋</div><div class="nm">半透明 レジ袋 Mサイズ 50枚×48袋 合計2400枚</div><div class="pr">￥4,620</div></a></div>
+  </div>
+
+  <!-- EC サイトに置くのはこの 1 行だけ -->
+  <script src="/js/widget.js" data-member-token-url="/widget-demo/token" async></script>
+</body>
+</html>

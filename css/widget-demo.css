@@ -1,0 +1,47 @@
+/* チャットウィジェットの動作確認ページ（/widget-demo、開発環境のみ）用のダミー EC サイト。
+   実在の EC サイトのデザインではない。ボタン・吹き出し・チャット画面は js/widget.js が表示する。 */
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.6 -apple-system, "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif; color: #222; background: #fff; }
+a { color: inherit; text-decoration: none; }
+
+.ec-top { background: #f6f3ee; font-size: 12px; color: #6b6255; text-align: center; padding: 6px 12px; }
+.ec-head { display: flex; align-items: center; gap: 24px; padding: 14px 32px; border-bottom: 1px solid #eee; }
+.ec-head img { height: 44px; display: block; }
+.ec-search { flex: 1; max-width: 520px; display: flex; }
+.ec-search input { flex: 1; min-width: 0; padding: 9px 12px; border: 1px solid #d9d4cc; border-radius: 6px 0 0 6px; font: inherit; }
+.ec-search button { padding: 0 18px; border: 0; background: #8a6d3b; color: #fff; border-radius: 0 6px 6px 0; font: inherit; cursor: pointer; }
+.ec-icons { margin-left: auto; display: flex; gap: 18px; font-size: 13px; color: #555; white-space: nowrap; }
+.ec-nav { display: flex; gap: 28px; padding: 10px 32px; font-size: 13px; border-bottom: 1px solid #eee; overflow-x: auto; white-space: nowrap; }
+.ec-nav a:hover, .ec-item a:hover .nm { color: #8a6d3b; }
+.ec-hero {
+  margin: 20px 32px; height: 220px; border-radius: 12px; background: linear-gradient(120deg, #efe6d6, #f8f4ec 60%, #e9f0f6);
+  display: flex; flex-direction: column; justify-content: center; padding: 0 48px;
+}
+.ec-hero h1 { margin: 0 0 6px; font-size: 26px; }
+.ec-hero p { margin: 0; color: #6b6255; }
+.ec-sec { margin: 8px 32px 4px; font-size: 18px; font-weight: 700; }
+.ec-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; padding: 12px 32px 60px; }
+.ec-item a { display: block; }
+.ec-item .ph { aspect-ratio: 1; border-radius: 10px; display: grid; place-items: center; font-size: 13px; color: #fff; font-weight: 700; }
+.ec-item .nm { margin-top: 8px; font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ec-item .pr { color: #c0392b; font-weight: 700; }
+.ph-1 { background: #9ec5e8; } .ph-2 { background: #5b8def; } .ph-3 { background: #b9c3cf; } .ph-4 { background: #a3b18a; }
+.ph-5 { background: #d4a373; } .ph-6 { background: #c9ada7; } .ph-7 { background: #8ecae6; } .ph-8 { background: #e5989b; }
+
+@media (max-width: 600px) {
+  .ec-head { padding: 10px 14px; gap: 10px; }
+  .ec-head img { height: 32px; }
+  .ec-search, .ec-icons .txt { display: none; }
+  .ec-icons { gap: 14px; font-size: 18px; }
+  .ec-nav { padding: 8px 14px; gap: 18px; }
+  .ec-hero { margin: 12px 14px; height: 150px; padding: 0 20px; }
+  .ec-hero h1 { font-size: 19px; }
+  .ec-sec { margin: 6px 14px; font-size: 16px; }
+  .ec-grid { grid-template-columns: repeat(2, 1fr); gap: 12px; padding: 8px 14px 90px; }   /* 下はチャットボタンの分を空ける */
+}
+
+/* v19：デモ用の EC ログイン切り替え（偽の EC-CUBE） */
+.ec-demo-bar { background: #1f2937; color: #e5e7eb; font-size: 12px; padding: 6px 12px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.ec-demo-bar a { padding: 2px 10px; border: 1px solid #4b5563; border-radius: 999px; color: #e5e7eb; }
+.ec-demo-bar a:hover { border-color: #9ca3af; }
+.ec-demo-bar a.on { background: #fbbf24; border-color: #fbbf24; color: #1f2937; font-weight: 700; }

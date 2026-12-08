@@ -4,25 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>サポート管理画面</title>
+  <link rel="icon" type="image/png" href="/img/favicon-deer.png">
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/admin.css">
 </head>
-<body>
+<body class="admin">
   <header class="topbar">
-    <div class="logo">📋 AI カスタマーサポート · 管理画面</div>
+    <div class="logo">📋 <span class="pc-only">AI カスタマーサポート · </span>管理画面</div>
     <div class="actions">
       <button id="llm-chip" class="llm-chip" title="AI モデル設定"><i class="dot gray" id="llm-dot"></i><span id="llm-text">-</span></button>
-      <a class="btn primary-link" href="/?demo=1" target="_blank">▶ 自動デモ</a>
-      <a class="btn" href="/" target="_blank">お客様画面を開く ↗</a>
+      <a class="btn primary-link" href="/?demo=1" target="_blank" title="自動デモ" aria-label="自動デモ">▶<span class="lbl"> 自動デモ</span></a>
+      <a class="btn" href="/" target="_blank" title="お客様画面を開く" aria-label="お客様画面を開く"><span class="lbl">お客様画面を開く </span>↗</a>
       <button id="logout">ログアウト</button>
     </div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="monitor">リアルタイム監視</button>
-    <button class="tab" data-tab="tickets">チケット <span class="tab-badge" id="tab-ticket-n" hidden></span></button>
+    <button class="tab active" data-tab="monitor">問い合わせ</button>
+    <button class="tab" data-tab="tickets">有人対応 <span class="tab-badge" id="tab-ticket-n" hidden></span></button>
+    <button class="tab" data-tab="orders">配送状況</button>
     <button class="tab" data-tab="knowledge">ナレッジベース</button>
     <button class="tab" data-tab="settings">AI モデル設定</button>
+    <button class="tab" data-tab="notify">メール通知</button>
+    <button class="tab" data-tab="rakuten">楽天問い合わせ <span class="tab-badge" id="tab-rakuten-n" title="未対応の楽天の問い合わせ" hidden></span></button>
+    <button class="tab" data-tab="amazon">Amazon 問い合わせ <span class="tab-badge" id="tab-amazon-n" title="未対応の Amazon の問い合わせ" hidden></span></button>
   </nav>
 
   <!-- リアルタイム監視 -->
@@ -48,6 +53,16 @@
             <option value="">すべての分類</option>
           </select>
         </div>
+        <div class="list-head">
+          <select id="gap-filter" class="cat-filter" title="改善候補（お客様が 👎 と評価した回答・AI が答えられなかった質問）で絞り込み">
+            <option value="">すべての会話</option>
+            <option value="gaps_open">改善候補あり（未対応）</option>
+            <option value="bad_open">👎 あり（未対応）</option>
+            <option value="bad">👎 あり（対応済みを含む）</option>
+            <option value="unanswered_open">答えられなかった質問あり（未対応）</option>
+          </select>
+          <span class="badge red" id="gap-open-n" title="未対応の改善候補の数" hidden></span>
+        </div>
         <label class="toggle"><input type="checkbox" id="auto-refresh" checked> 3 秒ごとに自動更新</label>
         <label class="toggle"><input type="checkbox" id="follow" checked> 最新の会話を自動表示</label>
         <ul id="session-list" class="session-list"></ul>
@@ -58,19 +73,38 @@
         <div id="detail-empty" class="muted center">← 左の一覧から会話を選択してください</div>
         <div id="detail" hidden>
           <div class="detail-head">
-            <div>
+            <button id="d-back" class="m-only back-btn" type="button" aria-label="会話一覧に戻る">← 一覧</button>
+            <div class="detail-head-text">
               <div class="detail-title" id="d-title"></div>
               <div class="muted" id="d-meta"></div>
             </div>
-            <button id="d-delete" class="danger">会話を削除</button>
+            <span class="detail-head-buttons">
+              <button id="d-wide" class="pc-only" type="button" title="右のメッセージ分析を閉じて、会話ログと回答の入力欄を広く表示します">回答欄を広げる</button>
+              <button id="d-delete" class="danger">会話を削除</button>
+            </span>
           </div>
-          <div class="muted hint">お客様のメッセージをクリックすると分析結果を表示します →</div>
           <div id="d-messages" class="messages"></div>
+          <!-- v15：担当者として回答（お問い合わせフォームが送信された会話だけ） -->
+          <div id="d-reply" class="reply-box" hidden>
+            <label for="d-reply-text" class="muted">担当者として回答（お客様のチャット画面に「担当者より」として表示されます）</label>
+            <textarea id="d-reply-text" rows="2" maxlength="2000" placeholder="回答を入力してください。急ぎでなくてかまいません。"></textarea>
+            <div class="reply-actions">
+              <span class="muted" id="d-reply-note"></span>
+              <span class="reply-buttons">
+                <button id="d-reply-draft" type="button" title="会話とお問い合わせの内容から、AI が回答の下書きを作ります（送信はしません）">AI で下書き</button>
+                <button id="d-reply-send" class="primary" type="button">回答を送信</button>
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 
-      <!-- メッセージ分析 -->
-      <div class="analysis">
+      <!-- メッセージ分析（スマートフォンでは下から出るシート） -->
+      <div class="analysis" id="analysis">
+        <div class="sheet-head m-only">
+          <b>分析</b>
+          <button id="a-close" type="button" aria-label="分析を閉じる">閉じる ✕</button>
+        </div>
         <div class="block">
           <h3>メッセージ分析</h3>
           <div id="a-empty" class="muted">お客様のメッセージを選択してください</div>
@@ -97,6 +131,7 @@
         </div>
       </div>
     </div>
+    <div class="sheet-backdrop" id="sheet-backdrop"></div>
   </section>
 
   <!-- チケット -->
@@ -108,11 +143,39 @@
         <button class="filter" data-status="対応中">対応中</button>
         <button class="filter" data-status="完了">完了</button>
       </div>
-      <table class="ticket-table">
-        <thead><tr><th>受付番号</th><th>種別</th><th>内容</th><th>会話</th><th>作成日時</th><th>ステータス</th></tr></thead>
+      <table class="ticket-table rwd-cards">
+        <thead><tr><th>受付番号</th><th>種別</th><th>ご相談内容</th><th>会話</th><th>受付日時</th><th>回答</th><th>ステータス</th></tr></thead>
         <tbody id="ticket-rows"></tbody>
       </table>
     </div>
+  </section>
+
+  <!-- 注文（v6：DB の注文・商品） -->
+  <section id="tab-orders" class="tab-body" hidden>
+    <div class="block kb-head">
+      <div>
+        <div><b>注文データ</b> <span class="muted" id="ord-meta"></span></div>
+        <div class="muted">チャットの注文照会・配送状況はこのデータを参照します（お客様には本人確認後のみ表示）。</div>
+      </div>
+      <div class="ord-actions">
+        <input type="file" id="ord-file" accept=".json,application/json" hidden>
+        <button id="ord-import" class="primary">JSON を取り込む</button>
+      </div>
+    </div>
+    <div class="block">
+      <div class="ticket-filters">
+        <input id="ord-search" class="kb-search" type="search" autocomplete="off" spellcheck="false" placeholder="注文番号・メールアドレス・商品名で検索…">
+        <select id="ord-status" class="cat-filter">
+          <option value="">すべてのステータス</option>
+          <option>注文受付</option><option>発送準備中</option><option>発送済み</option><option>配達完了</option><option>キャンセル</option>
+        </select>
+      </div>
+      <table class="ticket-table rwd-cards">
+        <thead><tr><th>注文番号</th><th>注文日時</th><th>商品</th><th>合計</th><th>ステータス</th><th>配送</th><th>メール</th></tr></thead>
+        <tbody id="ord-rows"></tbody>
+      </table>
+    </div>
+    <div class="block" id="ord-detail" hidden></div>
   </section>
 
   <!-- ナレッジベース -->
@@ -124,15 +187,78 @@
       </div>
       <button id="kb-crawl" class="primary">⟳ 公式サイトから再取得</button>
     </div>
+    <!-- v11：改善候補（👎・答えられなかった質問。TODO #19） -->
+    <div class="block" id="gap-block">
+      <div class="kb-block-head">
+        <h3>改善候補（<span id="gap-n">0</span>）</h3>
+        <div class="gap-filters">
+          <select id="gap-status" class="cat-filter" title="対応状況">
+            <option value="open">未対応</option>
+            <option value="all">対応済みを含む</option>
+          </select>
+          <select id="gap-kind" class="cat-filter" title="種別">
+            <option value="all">👎＋答えられなかった</option>
+            <option value="bad">👎 のみ</option>
+            <option value="unanswered">答えられなかった のみ</option>
+          </select>
+          <select id="gap-days" class="cat-filter" title="期間">
+            <option value="7">最近 7 日</option>
+            <option value="30" selected>最近 30 日</option>
+            <option value="0">全期間</option>
+          </select>
+          <select id="gap-group" class="cat-filter" title="まとめ方">
+            <option value="similar">似た言い回しをまとめる</option>
+            <option value="text">同じ文だけまとめる</option>
+            <option value="faq">近い FAQ ごとにまとめる</option>
+            <option value="ai">AI の分類でまとめる</option>
+          </select>
+          <button id="gap-ai" type="button" title="今の条件の質問を AI に送り、内容ごとに分類します（AI モデルを 1 回呼び出します）">AI で分類</button>
+        </div>
+      </div>
+      <p class="muted">お客様が「👎」と評価した回答と、AI が答えられなかった質問です（返品・健康などの有人対応、注文番号の入力待ちは含みません）。ここから FAQ を登録・修正すると「対応済み」になります。</p>
+      <div id="gap-list" class="gap-list"></div>
+    </div>
     <div class="block">
       <input id="kb-search" class="kb-search" type="search" autocomplete="off" placeholder="ナレッジベースを絞り込み…（例：送料、ニトリル）">
     </div>
     <div class="kb-grid">
-      <div class="block"><h3>FAQ（<span id="kb-faq-n">0</span>）</h3><div id="kb-faqs" class="kb-list"></div></div>
+      <div class="block">
+        <div class="kb-block-head"><h3>FAQ（<span id="kb-faq-n">0</span>）</h3><button id="kb-add">＋ FAQ を追加</button></div>
+        <div id="kb-faqs" class="kb-list"></div>
+      </div>
       <div class="block"><h3>商品（<span id="kb-prod-n">0</span>）</h3><div id="kb-products" class="kb-list"></div></div>
+    </div>
+    <div class="block">
+      <h3>手動登録・変更（<span id="kb-manual-n">0</span>）</h3>
+      <p class="muted">管理画面で追加・上書き・非表示にした FAQ です。公式サイトから再取得しても消えません。</p>
+      <div id="kb-manual" class="kb-list"></div>
     </div>
     <div class="block"><h3>店舗情報ページ</h3><div id="kb-pages" class="kb-list"></div></div>
   </section>
+
+  <!-- FAQ の手動登録（ナレッジベース・リアルタイム監視の両方から開くため、タブの外に置く） -->
+    <dialog id="kb-dialog">
+      <form id="kb-form">
+        <h3 id="kb-dlg-title">FAQ を追加</h3>
+        <div id="kb-dlg-orig" class="kb-orig" hidden></div>
+        <button type="button" id="kb-dlg-switch" class="linklike kb-switch" hidden>質問の内容が違う場合：この質問を新しい FAQ として追加する →</button>
+        <label class="field-label" for="kb-f-cat">カテゴリ <span class="muted">（任意。上書きで空欄なら元のカテゴリのまま）</span></label>
+        <input id="kb-f-cat" maxlength="40" autocomplete="off">
+        <div id="kb-f-q-wrap">
+          <label class="field-label" for="kb-f-q">質問</label>
+          <input id="kb-f-q" maxlength="300" autocomplete="off" placeholder="例：土曜日は発送していますか？">
+        </div>
+        <label class="field-label" for="kb-f-a">回答 <span class="muted">（テキストのみ。お客様にそのまま表示され、AI の回答の根拠にもなります）</span></label>
+        <textarea id="kb-f-a" maxlength="3000" rows="7"></textarea>
+        <label class="kb-check"><input type="checkbox" id="kb-f-enabled" checked> 有効にする</label>
+        <div id="kb-dlg-error" class="test-result err" hidden></div>
+        <div class="dialog-actions">
+          <span class="spacer"></span>
+          <button type="button" id="kb-dlg-cancel">キャンセル</button>
+          <button type="submit" class="primary">保存</button>
+        </div>
+      </form>
+    </dialog>
 
   <!-- AI モデル設定 -->
   <section id="tab-settings" class="tab-body" hidden>
@@ -168,6 +294,170 @@
         <button id="cfg-save" class="primary">保存</button>
       </div>
       <p class="muted">🔒 画面には先頭と末尾の数文字のみ表示されます。本番環境ではキーを環境変数で管理し、データベースには保存しません。未接続の場合、お客様画面はルールエンジンのみで回答します。</p>
+    </div>
+
+    <div class="block settings-block" id="usage-block">
+      <div class="kb-head">
+        <h3>利用状況・費用（推定）</h3>
+        <button id="usage-reload" type="button">更新</button>
+      </div>
+      <div id="usage-warn" class="test-result info" hidden></div>
+      <div class="usage-cards">
+        <div><span>本日</span><b id="usage-today-cost">-</b><small id="usage-today-sub"></small></div>
+        <div><span>今月</span><b id="usage-month-cost">-</b><small id="usage-month-sub"></small></div>
+      </div>
+      <div class="kv"><span>今月の呼び出し回数</span><b id="usage-calls">-</b></div>
+      <div class="kv"><span>今月のトークン（入力 / 出力）</span><b id="usage-tokens">-</b></div>
+      <div class="kv"><span>今月のキャッシュ（書込 / 読込）</span><b id="usage-cache">-</b></div>
+      <div class="kv"><span>キャッシュ利用率</span><b id="usage-hit">-</b></div>
+      <div class="kv"><span>回答 1 件あたり</span><b id="usage-per">-</b></div>
+      <h4 class="usage-h">直近 30 日の費用</h4>
+      <div id="usage-chart" class="usage-chart" role="img" aria-label="日別の推定費用"></div>
+      <div class="usage-axis"><span id="usage-axis-from"></span><span id="usage-axis-max"></span><span id="usage-axis-to"></span></div>
+      <h4 class="usage-h">モデル別（直近 30 日）</h4>
+      <table class="ticket-table usage-table">
+        <thead><tr><th>モデル</th><th>回数</th><th>入力</th><th>出力</th><th>費用</th></tr></thead>
+        <tbody id="usage-models"></tbody>
+      </table>
+      <p class="muted">トークン数は API の応答から記録し、記録時点の単価で計算しています。価格改定・回答中の切断（推定で記録）・中継サーバーの独自料金などで Anthropic の請求額とは差が出ることがあります。正確な金額は Anthropic Console で確認してください。</p>
+    </div>
+  </section>
+
+  <!-- 有人対応のメール通知（v13） -->
+  <section id="tab-notify" class="tab-body" hidden>
+    <div class="block settings-block" id="notify-block">
+      <h3>有人対応のメール通知</h3>
+      <div id="ntf-warn" class="test-result info" hidden></div>
+      <div class="kv"><span>送信サーバー</span><b id="ntf-smtp">-</b></div>
+      <div class="kv"><span>送信元</span><b id="ntf-from">-</b></div>
+      <div class="kv"><span>通知の間隔・上限</span><b id="ntf-limits">-</b></div>
+      <label class="toggle ntf-toggle"><input type="checkbox" id="ntf-enabled"> 有人対応になったら管理者にメールで知らせる</label>
+      <label class="field-label" for="ntf-to">通知先メールアドレス <span class="muted" id="ntf-to-note">（1 行に 1 件）</span></label>
+      <textarea id="ntf-to" rows="4" spellcheck="false" autocomplete="off" placeholder="admin@example.com"></textarea>
+      <div id="ntf-result" class="test-result" hidden></div>
+      <div class="dialog-actions">
+        <span class="spacer"></span>
+        <button id="ntf-test" type="button">テストメール送信</button>
+        <button id="ntf-save" type="button" class="primary">保存</button>
+      </div>
+      <h4 class="usage-h">最近の送信</h4>
+      <table class="ticket-table usage-table ntf-table">
+        <thead><tr><th>日時</th><th>内容</th><th>状態</th></tr></thead>
+        <tbody id="ntf-recent"></tbody>
+      </table>
+      <p class="muted">お客様への対応は変わりません（これまでどおりお問い合わせフォームをご案内し、お客様にはメールを送りません）。通知メールには会話の本文やお客様のメールアドレスは含めず、理由・受付番号・管理画面へのリンクだけを送ります。宛先を変更すると、変更前の宛先にもお知らせします。送信サーバー・アカウント・パスワードはサーバーの環境変数で管理します。</p>
+    </div>
+  </section>
+
+  <!-- v17：楽天の問い合わせ（R-Messe）。楽天 RMS の API で取得し、担当者が回答する -->
+  <section id="tab-rakuten" class="tab-body" hidden>
+    <div class="block rk-head">
+      <div class="rk-head-text">
+        <div><b>楽天の問い合わせ</b> <span class="badge" id="rk-mode"></span> <span class="muted" id="rk-sync-meta"></span></div>
+        <div class="muted" id="rk-note"></div>
+      </div>
+      <button id="rk-sync" type="button" class="primary">今すぐ取得</button>
+    </div>
+    <div id="rk-error" class="test-result err" hidden></div>
+    <div class="rk-grid">
+      <div class="block list-block">
+        <div class="list-head">
+          <input id="rk-search" type="search" placeholder="内容・注文番号・お客様名で検索…" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="ticket-filters rk-filters">
+          <button class="filter active" data-status-filter="">すべて</button>
+          <button class="filter" data-status-filter="未対応">未対応 <span id="rk-n-未対応"></span></button>
+          <button class="filter" data-status-filter="対応中">対応中 <span id="rk-n-対応中"></span></button>
+          <button class="filter" data-status-filter="完了">完了</button>
+        </div>
+        <ul id="rk-list" class="session-list rk-list"></ul>
+      </div>
+      <div class="block detail-block rk-detail-block">
+        <div id="rk-empty" class="muted center">← 左の一覧から問い合わせを選択してください</div>
+        <div id="rk-detail" class="rk-detail" hidden>
+          <div class="detail-head">
+            <button id="rk-back" class="m-only back-btn" type="button" aria-label="問い合わせ一覧に戻る">← 一覧</button>
+            <div class="detail-head-text">
+              <div class="detail-title" id="rk-title"></div>
+              <div class="muted" id="rk-meta"></div>
+            </div>
+            <span class="detail-head-buttons">
+              <select id="rk-status" class="status-select" title="対応状況（完了にすると楽天側も完了になります）">
+                <option>未対応</option><option>対応中</option><option>完了</option>
+              </select>
+              <a id="rk-open" class="rk-open" target="_blank" rel="noopener noreferrer" hidden>R-Messe で開く</a>
+            </span>
+          </div>
+          <div id="rk-messages" class="messages rk-messages"></div>
+          <div class="reply-box">
+            <label for="rk-reply-text" class="muted">お客様への回答（楽天の問い合わせに送信されます。送信後は取り消せません）</label>
+            <textarea id="rk-reply-text" rows="2" maxlength="5000" placeholder="回答を入力してください。"></textarea>
+            <div class="reply-actions">
+              <span class="muted" id="rk-reply-note"></span>
+              <span class="reply-buttons">
+                <button id="rk-reply-draft" type="button">AI で下書き</button>
+                <button id="rk-reply-send" class="primary" type="button">楽天に送信</button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- v18：Amazon の購入者メッセージ。Amazon が転送するメールを IMAP で取得し、担当者が中継アドレスへメールで回答する -->
+  <section id="tab-amazon" class="tab-body" hidden>
+    <div class="block rk-head">
+      <div class="rk-head-text">
+        <div><b>Amazon の問い合わせ</b> <span class="badge" id="az-mode"></span> <span class="muted" id="az-sync-meta"></span></div>
+        <div class="muted" id="az-note"></div>
+      </div>
+      <button id="az-sync" type="button" class="primary">今すぐ取得</button>
+    </div>
+    <div id="az-error" class="test-result err" hidden></div>
+    <div class="rk-grid">
+      <div class="block list-block">
+        <div class="list-head">
+          <input id="az-search" type="search" placeholder="内容・注文番号・購入者名・件名で検索…" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="ticket-filters rk-filters">
+          <button class="filter active" data-status-filter="">すべて</button>
+          <button class="filter" data-status-filter="未対応">未対応 <span id="az-n-未対応"></span></button>
+          <button class="filter" data-status-filter="対応中">対応中 <span id="az-n-対応中"></span></button>
+          <button class="filter" data-status-filter="完了">完了</button>
+        </div>
+        <ul id="az-list" class="session-list rk-list"></ul>
+      </div>
+      <div class="block detail-block rk-detail-block">
+        <div id="az-empty" class="muted center">← 左の一覧から問い合わせを選択してください</div>
+        <div id="az-detail" class="rk-detail" hidden>
+          <div class="detail-head">
+            <button id="az-back" class="m-only back-btn" type="button" aria-label="問い合わせ一覧に戻る">← 一覧</button>
+            <div class="detail-head-text">
+              <div class="detail-title" id="az-title"></div>
+              <div class="muted" id="az-meta"></div>
+            </div>
+            <span class="detail-head-buttons">
+              <select id="az-status" class="status-select" title="対応状況（この画面だけの管理です。セラーセントラルの「返信不要」は向こうで操作してください）">
+                <option>未対応</option><option>対応中</option><option>完了</option>
+              </select>
+              <a id="az-open" class="rk-open" target="_blank" rel="noopener noreferrer" hidden>セラーセントラルで開く</a>
+            </span>
+          </div>
+          <div id="az-messages" class="messages rk-messages"></div>
+          <div class="reply-box">
+            <label for="az-reply-text" class="muted">購入者への回答（メールで Amazon に送り、購入者に届きます。送信後は取り消せません。URL・連絡先は書けません）</label>
+            <textarea id="az-reply-text" rows="2" maxlength="5000" placeholder="回答を入力してください。"></textarea>
+            <div class="reply-actions">
+              <span class="muted" id="az-reply-note"></span>
+              <span class="reply-buttons">
+                <button id="az-reply-draft" type="button">AI で下書き</button>
+                <button id="az-reply-send" class="primary" type="button">Amazon に送信</button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 

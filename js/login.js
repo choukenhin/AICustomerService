@@ -15,7 +15,12 @@ document.getElementById("login-form").addEventListener("submit", async e => {
         password: document.getElementById("password").value,
       }),
     });
-    if (res.ok) { location.href = "/admin"; return; }
+    // 通知メールのリンク（/admin?session=…）から来た場合は、ログイン後にその会話を開く
+    if (res.ok) {
+      const sid = new URLSearchParams(location.search).get("session") || "";
+      location.href = "/admin" + (/^[\w-]{1,80}$/.test(sid) ? "?session=" + sid : "");
+      return;
+    }
     let msg = "ログインに失敗しました";
     try { const d = await res.json(); if (typeof d.detail === "string") msg = d.detail; } catch (_) {}
     err.textContent = msg;
