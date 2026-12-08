@@ -516,7 +516,7 @@
     const who = member ? escapeHtml(member.label) : "ゲスト様";
     const note = member ? "<br>ログイン中の会員さまは、ご注文番号やメールアドレスの入力なしでご注文状況を確認できます。" : "";
     addMsg("bot",
-      `${who}、<b>${escapeHtml(brand.name)}</b>（業務用手袋・ゴミ袋・衛生用品の通販）へようこそ！${escapeHtml(brand.botName)}がご質問にお答えします。${note}<br>日本語・中国語どちらでもご質問いただけます。よくあるご質問はこちら：`,
+      `${who}、<b>${escapeHtml(brand.name)}</b>（業務用手袋・ゴミ袋・衛生用品の通販）へようこそ！${escapeHtml(brand.botName)}がご質問にお答えします。${note}<br>よくあるご質問はこちら：`,
       ["送料はいくら？", "いつ発送されますか？", "食品に使える手袋は？", "PVC手袋とニトリル手袋の違い",
        member ? "最近のご注文を確認" : "注文照会", "有人対応"]);
   }

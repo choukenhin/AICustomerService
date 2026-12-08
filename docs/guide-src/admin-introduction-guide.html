@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>AI チャットサポート 導入ガイド（管理者向け）</title>
+<style>
+  @page {
+    size: A4;
+    margin: 18mm 16mm 18mm 16mm;
+    @bottom-center { content: counter(page) " / " counter(pages); font-size: 8.5pt; color: #777; }
+    @top-right { content: "AI チャットサポート 導入ガイド（管理者向け）"; font-size: 8pt; color: #999; }
+  }
+  @page :first {
+    @bottom-center { content: none; }
+    @top-right { content: none; }
+  }
+  :root { --ink:#1d2433; --sub:#5b6474; --line:#d9dee7; --accent:#1f5fa8; --soft:#eef4fb; --warn:#b4531a; --warnbg:#fff4ea; --ok:#2e7d4f; }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { font-family: "Yu Gothic Medium","Yu Gothic","Meiryo",sans-serif; color: var(--ink); font-size: 9.6pt; line-height: 1.7; margin: 0; }
+  h1, h2, h3 { font-family: "Yu Gothic","Meiryo",sans-serif; font-weight: 700; line-height: 1.4; }
+  h2 { font-size: 15pt; color: var(--accent); border-bottom: 2px solid var(--accent); padding-bottom: 3px; margin: 0 0 10px; break-after: avoid; }
+  h2 .no { display:inline-block; min-width: 1.6em; }
+  h3 { font-size: 11pt; margin: 16px 0 6px; padding-left: 8px; border-left: 4px solid var(--accent); break-after: avoid; }
+  h4 { font-size: 10pt; margin: 12px 0 4px; break-after: avoid; }
+  p { margin: 4px 0 8px; }
+  ul, ol { margin: 4px 0 8px; padding-left: 1.5em; }
+  li { margin: 1px 0; }
+  code { font-family: "Consolas","BIZ UDGothic",monospace; font-size: 8.6pt; background: #f2f4f7; padding: 0 3px; border-radius: 3px; }
+  pre { font-family: "Consolas","BIZ UDGothic",monospace; font-size: 8.4pt; background: #f5f7fa; border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; margin: 6px 0 10px; white-space: pre-wrap; line-height: 1.5; break-inside: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 6px 0 12px; font-size: 8.9pt; break-inside: auto; }
+  th, td { border: 1px solid var(--line); padding: 4px 7px; vertical-align: top; text-align: left; }
+  th { background: var(--soft); font-weight: 700; }
+  tr { break-inside: avoid; }
+  thead { display: table-header-group; }
+  .chapter { break-before: page; }
+  .keep { break-inside: avoid; }
+  .note, .warn, .tip { border-radius: 5px; padding: 7px 11px; margin: 8px 0 12px; break-inside: avoid; }
+  .note { background: var(--soft); border-left: 4px solid var(--accent); }
+  .warn { background: var(--warnbg); border-left: 4px solid var(--warn); }
+  .tip { background: #eef7f1; border-left: 4px solid var(--ok); }
+  .note b.t, .warn b.t, .tip b.t { display:block; margin-bottom: 2px; }
+  .warn b.t { color: var(--warn); }
+  .tip b.t { color: var(--ok); }
+  .check li { list-style: none; position: relative; padding-left: 1.3em; margin-left: -1.3em; }
+  .check li::before { content: "□"; position: absolute; left: 0; color: var(--accent); }
+  .tag { display:inline-block; font-size: 7.8pt; padding: 0 6px; border-radius: 9px; border:1px solid; line-height: 1.6; white-space: nowrap; }
+  .tag.must { color: #b3261e; border-color: #e6a7a2; background:#fdf0ef; }
+  .tag.rec { color: var(--accent); border-color: #a9c3e3; background: var(--soft); }
+  .tag.opt { color: var(--sub); border-color: #c9ced8; background:#f6f7f9; }
+  .small { font-size: 8.4pt; color: var(--sub); }
+
+  /* 表紙 */
+  .cover { height: 255mm; display: flex; flex-direction: column; justify-content: space-between; }
+  .cover .band { background: var(--accent); color: #fff; padding: 26mm 14mm 16mm; border-radius: 0 0 10px 10px; }
+  .cover .kicker { font-size: 10.5pt; letter-spacing: .1em; opacity: .85; }
+  .cover h1 { font-size: 27pt; margin: 6px 0 6px; }
+  .cover .subt { font-size: 13pt; opacity: .95; }
+  .cover .meta { padding: 0 14mm; }
+  .cover .meta table { width: auto; font-size: 9.6pt; }
+  .cover .meta th { background: none; border: none; padding: 3px 16px 3px 0; color: var(--sub); font-weight: normal; }
+  .cover .meta td { border: none; padding: 3px 0; }
+  .cover .foot { padding: 0 14mm; font-size: 8.4pt; color: var(--sub); border-top: 1px solid var(--line); padding-top: 8px; }
+
+  /* 目次 */
+  .toc ol { list-style: none; padding: 0; margin: 0; columns: 1; }
+  .toc li { display: flex; border-bottom: 1px dotted var(--line); padding: 4px 0; font-size: 10pt; }
+  .toc li .n { width: 2.4em; color: var(--accent); font-weight: 700; }
+  .toc li .d { margin-left: auto; color: var(--sub); font-size: 8.6pt; }
+
+  /* フロー図 */
+  .flow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0 12px; }
+  .flow .s { border: 1px solid #a9c3e3; background: var(--soft); border-radius: 6px; padding: 6px 7px; font-size: 8.4pt; line-height: 1.45; position: relative; }
+  .flow .s b { display: block; color: var(--accent); font-size: 8pt; }
+  .flow .s.opt { background: #f6f7f9; border-color: #c9ced8; border-style: dashed; }
+  .flow .s.opt b { color: var(--sub); }
+  .arch { display: grid; grid-template-columns: 1fr 1.25fr 1fr; gap: 10px; align-items: stretch; margin: 8px 0 12px; break-inside: avoid; }
+  .arch .box { border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font-size: 8.5pt; line-height: 1.5; }
+  .arch .box h5 { margin: 0 0 3px; font-size: 9pt; color: var(--accent); }
+  .arch .mid { background: var(--soft); border-color: #a9c3e3; }
+</style>
+</head>
+<body>
+
+<!-- ============ 表紙 ============ -->
+<section class="cover">
+  <div class="band">
+    <div class="kicker">いいもの本舗　AI チャットサポート</div>
+    <h1>本番導入ガイド</h1>
+    <div class="subt">EC サイトへの導入準備・手順・日常の運用</div>
+  </div>
+  <div class="meta">
+    <table>
+      <tr><th>対象サイト</th><td>iimono.co.jp（EC-CUBE）</td></tr>
+      <tr><th>対象バージョン</th><td>v19（会員 / ゲスト区分 第 1 期まで）</td></tr>
+      <tr><th>作成日</th><td>2026 年 12 月 8 日</td></tr>
+      <tr><th>読む人</th><td>導入を進める担当者・管理画面を使うバックオフィス担当者・サーバー担当者</td></tr>
+    </table>
+    <div class="note" style="margin-top:14px">
+      <b class="t">このガイドの使い方</b>
+      第 3 章で全体の流れと担当を確認し、第 4 章の準備物をそろえてから、第 5 章以降を順に進めてください。各章の末尾に、詳しい手順が書かれたシステム内の資料（<code>docs/</code> フォルダ）を記載しています。
+    </div>
+  </div>
+  <div class="foot">本書は社内資料です。サーバーのアドレス・パスワード・API キーなどの秘密情報は本書に書き込まず、別途安全な方法で管理してください。</div>
+</section>
+
+<!-- ============ 目次 ============ -->
+<section class="chapter toc">
+  <h2>目次</h2>
+  <ol>
+    <li><span class="n">1</span>システムの概要<span class="d">できること・構成・管理画面</span></li>
+    <li><span class="n">2</span>導入前に決めておくこと<span class="d">社内ルール・担当</span></li>
+    <li><span class="n">3</span>導入の全体の流れ<span class="d">10 ステップと担当</span></li>
+    <li><span class="n">4</span>準備するもの<span class="d">アカウント・契約・ドメイン</span></li>
+    <li><span class="n">5</span>サーバーの構築<span class="d">Alibaba Cloud 東京</span></li>
+    <li><span class="n">6</span>設定（環境変数）<span class="d">必須・推奨・任意</span></li>
+    <li><span class="n">7</span>ナレッジベースの準備<span class="d">公式サイトの取得・手動 FAQ</span></li>
+    <li><span class="n">8</span>注文データの取り込み<span class="d">注文照会のための準備</span></li>
+    <li><span class="n">9</span>メール通知の設定<span class="d">管理者への通知・お客様へのお知らせ</span></li>
+    <li><span class="n">10</span>公開前の社内テスト<span class="d">チェックリスト</span></li>
+    <li><span class="n">11</span>EC サイトへの埋め込みと公開<span class="d">チャットウィジェット</span></li>
+    <li><span class="n">12</span>日常の運用<span class="d">毎日・毎週・毎月の作業</span></li>
+    <li><span class="n">13</span>楽天・Amazon 問い合わせの連携（任意）</li>
+    <li><span class="n">14</span>会員連携（第 2 期の予定）<span class="d">EC-CUBE との接続</span></li>
+    <li><span class="n">15</span>セキュリティと個人情報<span class="d">公開前に確認すること</span></li>
+    <li><span class="n">16</span>困ったとき<span class="d">症状と確認事項</span></li>
+    <li><span class="n">付</span>関連資料の一覧</li>
+  </ol>
+</section>
+
+<!-- ============ 1 ============ -->
+<section class="chapter">
+  <h2><span class="no">1</span>システムの概要</h2>
+
+  <h3>できること</h3>
+  <table>
+    <thead><tr><th style="width:24%">機能</th><th>内容</th></tr></thead>
+    <tbody>
+      <tr><td>AI チャット回答</td><td>EC サイトの右下にチャットのボタンを置き、お客様の質問に 24 時間自動で答えます。回答の根拠は公式サイトから取得した FAQ・商品・店舗情報（ナレッジベース）です。</td></tr>
+      <tr><td>ルール回答（AI なしでも動作）</td><td>AI に接続できないとき・上限に達したときも、ルールで答えられる質問（送料・支払い方法・注文照会など）には答えます。</td></tr>
+      <tr><td>注文・配送状況の照会</td><td>「注文番号＋注文時のメールアドレス」で本人確認をして、注文状況・配送会社・追跡番号を表示します。</td></tr>
+      <tr><td>有人対応（お問い合わせフォーム）</td><td>返品・交換・不良品・返金・クレーム・健康に関わる相談は AI が答えず、チャット内のお問い合わせフォームに案内します。送信されるとチケットになり、担当者が管理画面から回答します。</td></tr>
+      <tr><td>管理画面</td><td>会話の監視・チケット対応・注文データ・ナレッジベース・AI の設定と費用・メール通知・楽天 / Amazon の問い合わせを 1 か所で扱います。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>構成</h3>
+  <div class="arch">
+    <div class="box"><h5>EC サイト（iimono.co.jp）</h5>全ページに 1 行のタグを追加。右下にチャットボタン → 押すとチャット画面（iframe）が開く。</div>
+    <div class="box mid"><h5>AI チャットサポート（本システム）</h5>Alibaba Cloud 東京のサーバー 1 台。<br>Nginx（HTTPS）＋ アプリ（FastAPI）＋ データベース（SQLite）。<br>お客様画面 <code>/</code>・管理画面 <code>/admin</code>。毎日自動バックアップ。</div>
+    <div class="box"><h5>外部サービス</h5>Claude API（AI の回答）<br>メール送信（SMTP：Google Workspace など）<br>任意：楽天 RMS API・Amazon 用メールボックス</div>
+  </div>
+  <p class="small">AI モデルは Anthropic 社の Claude（初期設定 <code>claude-haiku-5-5</code>）。AI にはナレッジベースと直近 10 件の会話だけを送り、会話中のメールアドレスは伏せ字にしてから送ります。</p>
+
+  <h3>管理画面のタブ</h3>
+  <table>
+    <thead><tr><th style="width:24%">タブ</th><th>使う場面</th></tr></thead>
+    <tbody>
+      <tr><td>リアルタイム監視</td><td>お客様との会話を見る。会話ごとの処理の流れ（意図の判定・回答の根拠など）を確認する。「担当者として回答」からお客様に回答する。</td></tr>
+      <tr><td>チケット</td><td>お問い合わせフォームから届いた相談の一覧と対応状況。</td></tr>
+      <tr><td>注文</td><td>注文照会に使う注文データの一覧・詳細・JSON の取り込み。</td></tr>
+      <tr><td>ナレッジベース</td><td>公式サイトからの再取得、FAQ の追加・上書き・非表示、「改善候補」（答えられなかった質問・👎 の回答）。</td></tr>
+      <tr><td>AI モデル設定</td><td>接続テスト、本日の AI 回答数 / 上限、利用状況・費用（推定）。</td></tr>
+      <tr><td>メール通知</td><td>通知先の設定、テストメール、最近の送信結果。</td></tr>
+      <tr><td>楽天問い合わせ / Amazon 問い合わせ</td><td>楽天 R-Messe・Amazon 購入者メッセージの取得と回答（設定したときだけ）。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============ 2 ============ -->
+<section class="chapter">
+  <h2><span class="no">2</span>導入前に決めておくこと</h2>
+  <p>システムの設定に入る前に、社内で次のことを決めてください。決まっていないと、公開後に「誰が・いつまでに」対応するかが曖昧になります。</p>
+  <table>
+    <thead><tr><th style="width:28%">項目</th><th>決める内容</th><th style="width:22%">関係する機能</th></tr></thead>
+    <tbody>
+      <tr><td>導入の責任者・担当</td><td>導入の責任者、サーバー担当、管理画面の担当者（チケット・問い合わせに回答する人）、EC サイトのテンプレートを編集する人。</td><td>全体</td></tr>
+      <tr><td>チャットのドメイン</td><td>EC サイトのサブドメインを推奨（例：<code>chat.iimono.co.jp</code>）。別ドメインにすると、ブラウザによってはページ移動後に会話が続かないことがあります。</td><td>第 5・11 章</td></tr>
+      <tr><td>お問い合わせへの回答期限</td><td>フォームを送ったお客様が回答を見られるのは、最後のやり取り・回答から 14 日間です。社内の回答目標（例：1 営業日以内）を決めてください。</td><td>第 12 章</td></tr>
+      <tr><td>有人対応の判断ルール</td><td>返品・交換・不良品・返金・健康に関わる相談は必ず担当者が回答します。社内の判断基準・回答のひな形を用意してください。</td><td>第 12 章</td></tr>
+      <tr><td>通知メールの宛先</td><td>フォームが送信されたときに通知を受け取るアドレス（最大 10 件）。個人ではなく共有のアドレスを推奨。</td><td>第 9 章</td></tr>
+      <tr><td>AI の費用の上限</td><td>1 日の AI 回答数の上限（初期値 2,000 回）と、Anthropic Console の月間上限額。</td><td>第 6 章</td></tr>
+      <tr><td>会話ログの保存期間</td><td>初期値 90 日。プライバシーポリシーに書く保存期間と合わせます。</td><td>第 15 章</td></tr>
+      <tr><td>プライバシーポリシー</td><td>チャットの内容を記録すること、AI（Anthropic 社・海外）に送ること、保存期間を記載するか、法務・担当者と確認します。</td><td>第 15 章</td></tr>
+      <tr><td>注文データの更新方法</td><td>注文照会に使う注文データを、誰が・どのくらいの頻度で取り込むか（第 8 章）。</td><td>第 8 章</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============ 3 ============ -->
+<section class="chapter">
+  <h2><span class="no">3</span>導入の全体の流れ</h2>
+  <div class="flow">
+    <div class="s"><b>STEP 1</b>決定・準備物をそろえる（第 2・4 章）</div>
+    <div class="s"><b>STEP 2</b>サーバー構築（第 5 章）</div>
+    <div class="s"><b>STEP 3</b>設定・API キー（第 6 章）</div>
+    <div class="s"><b>STEP 4</b>ナレッジベース確認・FAQ 追加（第 7 章）</div>
+    <div class="s"><b>STEP 5</b>注文データ取り込み（第 8 章）</div>
+    <div class="s"><b>STEP 6</b>メール通知（第 9 章）</div>
+    <div class="s"><b>STEP 7</b>社内テスト（第 10 章）</div>
+    <div class="s"><b>STEP 8</b>EC サイトに埋め込み・公開（第 11 章）</div>
+    <div class="s opt"><b>任意</b>楽天・Amazon 連携（第 13 章）</div>
+    <div class="s opt"><b>第 2 期</b>EC-CUBE 会員連携（第 14 章）</div>
+  </div>
+
+  <table>
+    <thead><tr><th style="width:10%">STEP</th><th style="width:30%">作業</th><th style="width:20%">主な担当</th><th>完了の目安</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>決定事項・準備物</td><td>導入責任者</td><td>第 4 章のチェックリストがすべて埋まった</td></tr>
+      <tr><td>2</td><td>サーバー構築</td><td>サーバー担当</td><td><code>https://チャットのドメイン/</code> が開き、管理画面にログインできる</td></tr>
+      <tr><td>3</td><td>設定・API キー</td><td>サーバー担当</td><td>管理画面「AI モデル設定」の接続テストが成功</td></tr>
+      <tr><td>4</td><td>ナレッジベース</td><td>管理画面担当</td><td>よくある質問 20〜30 件をチャットで試し、回答が正しい</td></tr>
+      <tr><td>5</td><td>注文データ</td><td>管理画面担当</td><td>実際の注文番号＋メールアドレスで照会できる</td></tr>
+      <tr><td>6</td><td>メール通知</td><td>サーバー担当・管理画面担当</td><td>テストメールが届き、通知先を保存した</td></tr>
+      <tr><td>7</td><td>社内テスト</td><td>全員</td><td>第 10 章のチェックリストがすべて OK</td></tr>
+      <tr><td>8</td><td>埋め込み・公開</td><td>EC サイト担当・サーバー担当</td><td>EC サイトの全ページにボタンが出て、会話・フォームが動く</td></tr>
+    </tbody>
+  </table>
+  <div class="tip"><b class="t">段階的な公開のすすめ</b>
+    いきなり全ページに出さず、まず社内の人だけが見るテストページ（公開していない URL）にタグを置いて 1〜2 週間試し、改善候補を見ながら FAQ を整えてから全ページに広げると安全です。</div>
+</section>
+
+<!-- ============ 4 ============ -->
+<section class="chapter">
+  <h2><span class="no">4</span>準備するもの</h2>
+  <table>
+    <thead><tr><th style="width:6%"></th><th style="width:28%">準備するもの</th><th>内容・注意</th><th style="width:14%">要否</th></tr></thead>
+    <tbody>
+      <tr><td>□</td><td>クラウドサーバー</td><td>Alibaba Cloud Simple Application Server、<b>日本（東京）リージョン</b>、Ubuntu 22.04、メモリ 2 GB 推奨。中国本土リージョンは Claude API が使えず ICP 備案も必要なため不可。</td><td><span class="tag must">必須</span></td></tr>
+      <tr><td>□</td><td>ドメイン・DNS</td><td>チャット用のドメイン（例：<code>chat.iimono.co.jp</code>）の A レコードをサーバーの IP に向ける。HTTPS 証明書は自動で取得（Let's Encrypt）。</td><td><span class="tag must">必須</span></td></tr>
+      <tr><td>□</td><td>Anthropic（Claude）の API キー</td><td>Anthropic Console で会社のアカウントを作り、支払い方法を登録して API キーを発行。<b>月間の利用上限（Spend limit）</b>も設定する。</td><td><span class="tag must">必須</span></td></tr>
+      <tr><td>□</td><td>送信用メールアカウント</td><td>通知専用のアカウント（例：<code>notify@会社のドメイン</code>）。Google Workspace なら 2 段階認証＋アプリ パスワード。送信元ドメインの SPF・DKIM を設定。</td><td><span class="tag rec">推奨</span></td></tr>
+      <tr><td>□</td><td>注文データ</td><td>EC-CUBE から出力した注文（注文番号・メールアドレス・状態・配送会社・追跡番号・明細）。第 8 章の形式に変換する手段。</td><td><span class="tag rec">推奨</span></td></tr>
+      <tr><td>□</td><td>EC サイトのテンプレート編集権限</td><td>全ページ共通のフッターに 1 行追加できること（できなければ Google タグマネージャー）。</td><td><span class="tag must">必須</span></td></tr>
+      <tr><td>□</td><td>楽天 RMS の API 情報</td><td>serviceSecret・licenseKey（90 日ごとに更新）・店舗 ID。</td><td><span class="tag opt">任意</span></td></tr>
+      <tr><td>□</td><td>Amazon 専用メールボックス</td><td>セラーセントラルで購入者メッセージの転送先・送信元として登録したアドレス、IMAP / SMTP のアプリ パスワード。</td><td><span class="tag opt">任意</span></td></tr>
+      <tr><td>□</td><td>プライバシーポリシーの確認</td><td>第 15 章の内容を法務・担当者と確認。</td><td><span class="tag must">必須</span></td></tr>
+    </tbody>
+  </table>
+  <div class="warn"><b class="t">秘密情報の扱い</b>
+    API キー・パスワード・licenseKey は、サーバーの設定ファイル <code>/etc/ai-support.env</code>（本人だけが読める権限 600）にだけ書きます。メール・チャット・本書・共有フォルダには書かないでください。</div>
+</section>
+
+<!-- ============ 5 ============ -->
+<section class="chapter">
+  <h2><span class="no">5</span>サーバーの構築</h2>
+  <p>サーバー担当が行います。構築スクリプト <code>deploy/setup.sh</code> が、必要なソフトの導入・アプリの配置・自動起動・Nginx・HTTPS・毎日のバックアップまでをまとめて行います。</p>
+
+  <h3>手順</h3>
+  <ol>
+    <li><b>サーバーを作成する</b>：リージョン「日本（東京）」、イメージ Ubuntu 22.04、メモリ 2 GB。</li>
+    <li><b>ファイアウォールを設定する</b>
+      <table style="width:80%">
+        <thead><tr><th>ポート</th><th>許可元</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td>22</td><td><b>自社の IP のみ</b></td><td>SSH（サーバーの操作）</td></tr>
+          <tr><td>80</td><td>すべて</td><td>HTTPS へのリダイレクト・証明書の発行</td></tr>
+          <tr><td>443</td><td>すべて</td><td>HTTPS</td></tr>
+        </tbody>
+      </table>
+      8000 番は開けません（アプリはサーバーの内側だけで待ち受けます）。</li>
+    <li><b>DNS を設定する</b>：<code>chat.iimono.co.jp → サーバーの IP</code> の A レコード。</li>
+    <li><b>プログラムをアップロードする</b>：社内の非公開 Git リポジトリから <code>git clone</code> するのがおすすめ。手元のテストデータ（<code>backend/data/app.db</code>・<code>admin_password.txt</code>・<code>secret_key</code>・<code>backend/.env</code>・<code>backend/.venv/</code>）はアップロードしません。</li>
+    <li><b>構築スクリプトを実行する</b>
+<pre>cd ~/AICustomerService
+sudo bash deploy/setup.sh chat.iimono.co.jp 管理者のメールアドレス</pre>
+      画面に表示される<b>管理画面のパスワード</b>を控え、パスワード管理ツールなど安全な場所に保管します（<code>/etc/ai-support.env</code> にも記載されています）。</li>
+    <li><b>API キーを設定する</b>（第 6 章）
+<pre>sudo nano /etc/ai-support.env      # ANTHROPIC_API_KEY=… を記入
+sudo systemctl restart ai-support</pre></li>
+    <li><b>動作を確認する</b>
+      <ul class="check">
+        <li><code>https://chat.iimono.co.jp/</code> でチャットできる</li>
+        <li><code>https://chat.iimono.co.jp/admin</code> にユーザー名 <code>admin</code> でログインできる</li>
+        <li>ログインせずに <code>/api/admin/settings</code> を開くと 401（拒否）になる</li>
+        <li>管理画面「AI モデル設定」の「接続テスト」が成功する</li>
+        <li><code>http://</code> で開くと <code>https://</code> に切り替わる</li>
+        <li><code>/docs</code>（開発用の API 説明画面）が表示されない ＝ 本番モードで動いている</li>
+      </ul></li>
+  </ol>
+
+  <h3>あわせて設定すること（推奨）</h3>
+  <ul>
+    <li>サーバーの<b>自動スナップショット</b>を有効にする。</li>
+    <li>CloudMonitor で CPU・ディスク使用率・死活監視のアラートを設定する。</li>
+    <li>管理画面を社内からだけ使う場合は、<code>deploy/nginx-ai-support.conf</code> の IP 制限を有効にして <code>setup.sh</code> を再実行する。</li>
+  </ul>
+  <p class="small">詳しい手順：<code>docs/deployment.md</code></p>
+</section>
+
+<!-- ============ 6 ============ -->
+<section class="chapter">
+  <h2><span class="no">6</span>設定（環境変数）</h2>
+  <p>設定はすべてサーバーの <code>/etc/ai-support.env</code> に書きます。<b>書き換えたら必ず再起動</b>してください：<code>sudo systemctl restart ai-support</code></p>
+
+  <h3>必ず確認する設定</h3>
+  <table>
+    <thead><tr><th style="width:30%">変数</th><th style="width:22%">設定する値</th><th>説明</th></tr></thead>
+    <tbody>
+      <tr><td><code>APP_ENV</code> <span class="tag must">必須</span></td><td><code>production</code></td><td>本番モード。<b>設定し忘れると開発モードで動き、本人確認が働かない・デモ注文が入る・API 説明画面が公開される</b>などの重大な問題があります。テンプレートには記載済みですが、必ず確認してください。</td></tr>
+      <tr><td><code>ANTHROPIC_API_KEY</code> <span class="tag must">必須</span></td><td>発行した API キー</td><td>AI の回答に使います。設定すると管理画面からは変更できません。</td></tr>
+      <tr><td><code>ADMIN_PASSWORD</code></td><td>（自動生成）</td><td>管理画面のパスワード。変えると既存のログインはすべて無効になります。</td></tr>
+      <tr><td><code>EMBED_ALLOWED_ORIGINS</code> <span class="tag must">必須</span></td><td><code>https://iimono.co.jp https://www.iimono.co.jp</code></td><td>チャットを埋め込んでよい EC サイトのアドレス。これが無いと EC サイトにチャットが表示されません（第 11 章）。</td></tr>
+      <tr><td><code>PUBLIC_BASE_URL</code> <span class="tag rec">推奨</span></td><td><code>https://chat.iimono.co.jp</code></td><td>通知メールに入れるリンク。未設定だとお客様への「回答が届きました」メールが送られません。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>運用に合わせて調整する設定</h3>
+  <table>
+    <thead><tr><th style="width:30%">変数</th><th style="width:12%">初期値</th><th>説明</th></tr></thead>
+    <tbody>
+      <tr><td><code>LLM_DAILY_LIMIT</code></td><td>2000</td><td>AI 回答の 1 日の上限（全体）。超えるとルール回答だけになります。費用の上限として使います。</td></tr>
+      <tr><td><code>CHAT_RATE_PER_MIN</code> / <code>TURN_RATE_PER_MIN</code></td><td>10 / 40</td><td>1 つの IP からの 1 分あたりの AI 呼び出し / 発言の上限（いたずら対策）。</td></tr>
+      <tr><td><code>RETENTION_DAYS</code></td><td>90</td><td>会話ログの保存日数（注文データは対象外）。プライバシーポリシーと合わせます。</td></tr>
+      <tr><td><code>SESSION_RESUME_MINUTES</code></td><td>30</td><td>ページ移動・再読み込みのあと会話が続く時間（分）。</td></tr>
+      <tr><td><code>INQUIRY_RESUME_DAYS</code></td><td>14</td><td>フォームを送ったお客様が回答を見られる日数。お知らせリンクの有効期限も同じ。</td></tr>
+      <tr><td><code>MAX_INQUIRIES_PER_SESSION</code></td><td>3</td><td>1 つの会話から送れるお問い合わせの数。</td></tr>
+      <tr><td><code>SMTP_HOST</code> ほか</td><td>—</td><td>メール送信（第 9 章）。</td></tr>
+      <tr><td><code>RAKUTEN_*</code> / <code>AMAZON_*</code></td><td>—</td><td>楽天・Amazon 連携（第 13 章）。</td></tr>
+      <tr><td><code>MEMBER_TOKEN_SECRET</code> ほか</td><td>—</td><td>会員連携。第 1 期では本番で設定しても動きません（第 14 章）。</td></tr>
+      <tr><td><code>OSS_BUCKET</code></td><td>—</td><td>設定するとバックアップを OSS（クラウドストレージ）にも保存します。</td></tr>
+    </tbody>
+  </table>
+  <p class="small">全項目の一覧：<code>docs/configuration.md</code>　テンプレート：<code>deploy/ai-support.env.example</code></p>
+</section>
+
+<!-- ============ 7 ============ -->
+<section class="chapter">
+  <h2><span class="no">7</span>ナレッジベースの準備</h2>
+  <p>AI はナレッジベース（公式サイトの FAQ・商品・店舗情報）だけを根拠に回答します。<b>ナレッジベースの質が回答の質を決めます。</b></p>
+
+  <h3>7.1 公式サイトから取得する</h3>
+  <ul>
+    <li>管理画面「ナレッジベース」→「⟳ 公式サイトから再取得」（約 1 分）。</li>
+    <li>取得するもの：トップページの「よくあるご質問」と FAQ チャットボットのデータ、全商品（名前・価格・規格・説明）、特定商取引法に基づく表記・当サイトについて・法人向けページなど。</li>
+    <li>robots.txt を守り、カート・会員ページなどは取得しません。</li>
+    <li>取得件数が前回の半分未満に減ったときは、安全のため更新しません（画面に理由を表示）。</li>
+  </ul>
+  <div class="note"><b class="t">いつ再取得するか</b>
+    公式サイトの FAQ・商品・送料・営業日などを変えたら、そのたびに再取得してください。再取得しないと、AI は古い情報で答えます。</div>
+
+  <h3>7.2 手動で FAQ を追加・修正する</h3>
+  <table>
+    <thead><tr><th style="width:22%">操作</th><th>使う場面</th></tr></thead>
+    <tbody>
+      <tr><td>FAQ を追加</td><td>公式サイトに無いが、よく聞かれる質問（年末年始の発送予定、キャンペーンなど）。</td></tr>
+      <tr><td>回答を上書き</td><td>公式 FAQ の回答が古い・チャット向けに直したいとき。</td></tr>
+      <tr><td>非表示にする</td><td>その公式 FAQ を AI の根拠に使いたくないとき。</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>手動の FAQ は公式サイトを再取得しても消えず、保存するとすぐ反映されます。</li>
+    <li>手動の FAQ は「店舗からの最新情報（最優先）」として AI に渡されます。</li>
+    <li>回答はテキストのみ（HTML・リンクは使えません）。</li>
+  </ul>
+  <div class="warn"><b class="t">手動 FAQ に社内情報を書かない</b>
+    手動 FAQ の内容は AI に渡されるため、お客様の聞き方によってはそのまま表示されることがあります。社内の連絡先・仕入れ値・内部の手順などは書かないでください。<br>
+    また、上書きできるのは FAQ だけです。同じ内容が商品説明や特定商取引法の表記にも書かれていると、AI がそちらで答えることがあります。公式サイト側も合わせて直してください。</div>
+
+  <h3>7.3 公開前に試す</h3>
+  <p>お客様からよく来る質問を 20〜30 件用意し、チャットで実際に聞いて、回答が正しいか・言い回しが適切かを確認します。間違っていれば、公式サイトを直して再取得するか、手動 FAQ で補います。</p>
+  <p class="small">詳しくは：<code>docs/knowledge-base.md</code></p>
+</section>
+
+<!-- ============ 8 ============ -->
+<section class="chapter">
+  <h2><span class="no">8</span>注文データの取り込み</h2>
+  <p>チャットの「注文照会」は、本システムに取り込んだ注文データを見て答えます（現在は EC-CUBE と直接はつながっていません）。本番ではデモ用の注文は入らないため、実際の注文を取り込む必要があります。</p>
+
+  <h3>取り込み方</h3>
+  <ol>
+    <li>EC-CUBE から注文を出力し、下の JSON 形式に変換する（変換の方法はサーバー担当・EC サイト担当で決める）。</li>
+    <li>管理画面「注文」タブ →「JSON を取り込む」。</li>
+    <li>結果（追加・更新の件数）を確認し、注文番号とメールアドレスでチャットから照会してみる。</li>
+  </ol>
+<pre>{
+  "products": [{"sku": "PVC-CL-M-1000", "name": "PVC手袋 透明 M 1000枚", "price": 4180}],
+  "orders": [{
+    "order_no": "100001", "email": "customer@example.com", "status": "発送済み",
+    "carrier": "ヤマト運輸", "tracking_no": "4567-8901-2345", "total": 4180,
+    "ordered_at": "2026-11-20T09:30:00+09:00",
+    "items":  [{"sku": "PVC-CL-M-1000", "name": "PVC手袋 透明 M 1000枚", "unit_price": 4180, "qty": 1}],
+    "events": [{"at": "2026-11-20T09:30:00+09:00", "text": "ご注文受付"}]
+  }]
+}</pre>
+  <table>
+    <thead><tr><th style="width:24%">項目</th><th>ルール</th></tr></thead>
+    <tbody>
+      <tr><td>注文番号</td><td>6 桁の数字。同じ番号を取り込むと、明細・配送履歴ごと置き換え（最新の状態で上書き）。</td></tr>
+      <tr><td>状態</td><td>注文受付 / 発送準備中 / 発送済み / 配達完了 / キャンセル のいずれか。</td></tr>
+      <tr><td>日時</td><td>ISO 8601（タイムゾーンが無ければ日本時間）または UNIX 秒。</td></tr>
+      <tr><td>件数</td><td>1 回に商品・注文それぞれ 500 件まで。<b>1 件でも誤りがあると全体を取り込みません。</b></td></tr>
+    </tbody>
+  </table>
+  <div class="note"><b class="t">更新の頻度</b>
+    取り込んだ時点の状態がお客様に表示されます。発送・追跡番号の入力に合わせて、毎日（できれば発送作業のあと）取り込むことをおすすめします。古いままだと「発送されたのに受付中と表示される」といった問い合わせの原因になります。</div>
+  <div class="warn"><b class="t">個人情報</b>
+    注文データにはお客様のメールアドレスが含まれます。会話ログと違い<b>自動では削除されません</b>。変換用のファイルは取り込み後に削除し、データベースのバックアップも社外に出さないでください。</div>
+  <p class="small">お客様の本人確認：注文番号＋注文時のメールアドレスの一致。存在しない番号・メールの不一致はそれぞれ 1 会話 3 回まで、超えるとお問い合わせフォームに案内します。</p>
+</section>
+
+<!-- ============ 9 ============ -->
+<section class="chapter">
+  <h2><span class="no">9</span>メール通知の設定</h2>
+  <p>次の 2 種類のメールを送ります。設定しなくてもシステムは動きますが、担当者が問い合わせに気づけない・お客様が回答に気づけないため、<b>本番では設定を強く推奨</b>します。</p>
+  <table>
+    <thead><tr><th style="width:24%">メール</th><th style="width:28%">送るとき</th><th>内容</th></tr></thead>
+    <tbody>
+      <tr><td>管理者への通知</td><td>お客様がお問い合わせフォームを送信したとき</td><td>理由・日時・受付番号・管理画面へのリンクだけ。会話の本文・お客様のメールアドレスは入れません。</td></tr>
+      <tr><td>お客様へのお知らせ</td><td>担当者が管理画面から回答したとき（フォームにメールアドレスを書いたお客様だけ）</td><td>「回答が届きました」と会話を開くリンク（14 日間有効）だけ。回答の内容は書きません。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>設定の手順（Google Workspace の例）</h3>
+  <ol>
+    <li>通知専用のアカウントを作る（例：<code>notify@会社のドメイン</code>）。担当者個人のアカウントは異動・パスワード変更で通知が止まるため避けます。</li>
+    <li>そのアカウントで 2 段階認証を有効にし、<b>アプリ パスワード</b>（16 文字）を発行する。</li>
+    <li>送信元ドメインの <b>SPF・DKIM</b> を設定する（未設定だとお客様側で迷惑メールに入りやすい）。</li>
+    <li>サーバーの設定に書いて再起動する。
+<pre>SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=notify@会社のドメイン
+SMTP_PASSWORD=（アプリ パスワード。空白なし）
+PUBLIC_BASE_URL=https://chat.iimono.co.jp</pre>
+      Alibaba Cloud は 25 番ポートが使えないため、587 か 465 を使います。</li>
+    <li>管理画面「メール通知」→「テストメール送信」で届くことを確認し、<b>通知先を保存</b>する。</li>
+  </ol>
+  <div class="note"><b class="t">送信の制限（いたずら対策）</b>
+    同じ会話からの管理者への通知・同じチケットへのお客様へのお知らせは 30 分に 1 通、管理者への通知は 1 日 100 通まで。通知先を変えると、変更前の宛先にもお知らせが届きます（乗っ取りに気づけるように）。</div>
+  <p class="small">詳しい手順・うまくいかないとき：<code>docs/mail-notification.md</code></p>
+</section>
+
+<!-- ============ 10 ============ -->
+<section class="chapter">
+  <h2><span class="no">10</span>公開前の社内テスト</h2>
+  <p>本番のサーバーで、社内の人がお客様になったつもりで試します。PC とスマートフォンの両方で確認してください。</p>
+
+  <h3>お客様画面</h3>
+  <ul class="check">
+    <li>ようこそメッセージ（「ゲスト様、…」）と、よくある質問のボタンが表示される</li>
+    <li>送料・支払い方法・納期など、よくある質問に正しく答える（第 7.3 節の質問集）</li>
+    <li>実際の注文番号＋メールアドレスで注文状況・配送状況が表示される。メールアドレスが違うと表示されない</li>
+    <li>存在しない注文番号を入れると、その旨が表示され、もう一度聞かれる</li>
+    <li>「返品したい」「商品が壊れていた」「返金してほしい」などで、AI が答えずにお問い合わせフォームが出る</li>
+    <li>答えられない質問でフォームが出る</li>
+    <li>回答の 👍 / 👎 が押せる</li>
+    <li>ページを移動・再読み込みしても会話が続く</li>
+  </ul>
+
+  <h3>お問い合わせフォームと担当者の回答</h3>
+  <ol>
+    <li>フォームを送信する（メールアドレスあり・なしの両方）。</li>
+    <li>管理者への通知メールが届き、リンクから管理画面の会話が開ける。</li>
+    <li>管理画面の会話画面で「担当者として回答」から回答する（「AI で下書き」も試す）。</li>
+    <li>お客様画面に 30 秒ほどで「担当者より」の回答が表示される。</li>
+    <li>タブを閉じて開き直しても、会話と回答が残っている。</li>
+    <li>メールアドレスを書いた場合、お知らせメールが届き、リンクから会話が開ける（迷惑メールフォルダも確認）。</li>
+  </ol>
+
+  <h3>管理画面</h3>
+  <ul class="check">
+    <li>リアルタイム監視にテストの会話が出て、処理の流れが見られる</li>
+    <li>チケットにフォームの内容が出る</li>
+    <li>AI モデル設定に本日の回答数・推定費用が出る</li>
+    <li>メール通知の「最近の送信」が「送信済み」になっている</li>
+  </ul>
+  <div class="tip"><b class="t">テストのあと</b>
+    テストの会話は保存期間（90 日）を過ぎると自動で消えます。テストのチケットは「完了」にしておくと、公開後の一覧が見やすくなります。</div>
+</section>
+
+<!-- ============ 11 ============ -->
+<section class="chapter">
+  <h2><span class="no">11</span>EC サイトへの埋め込みと公開</h2>
+
+  <h3>11.1 チャット側の設定</h3>
+  <p><code>EMBED_ALLOWED_ORIGINS</code> に EC サイトのアドレスを書いて再起動します（第 6 章）。書いていないサイトには、チャットは表示されません（なりすましサイトへの埋め込み防止）。</p>
+
+  <h3>11.2 EC サイト側にタグを追加</h3>
+  <p>EC-CUBE の全ページ共通のテンプレート（フッターなど）に、次の 1 行を追加します。テンプレートを編集できない場合は Google タグマネージャーの「カスタム HTML」でも構いません。</p>
+<pre>&lt;script src="https://chat.iimono.co.jp/js/widget.js" async&gt;&lt;/script&gt;</pre>
+  <table>
+    <thead><tr><th style="width:34%">任意の属性</th><th>効果</th></tr></thead>
+    <tbody>
+      <tr><td><code>data-teaser="…"</code></td><td>ボタン横の吹き出しの文言を変える。<code>off</code> で表示しない。</td></tr>
+      <tr><td><code>data-position="left"</code></td><td>左下に表示する（既定は右下）。他のボタンと重なるときに使う。</td></tr>
+      <tr><td><code>data-member-token-url</code></td><td>会員連携用（第 2 期）。第 1 期では付けません。</td></tr>
+    </tbody>
+  </table>
+  <div class="note"><b class="t">EC サイトで CSP を設定している場合</b>
+    チャットのドメインを <code>script-src</code>・<code>frame-src</code>・<code>img-src</code> に追加してください。</div>
+
+  <h3>11.3 表示の確認</h3>
+  <ul class="check">
+    <li>PC：右下に丸いボタンと吹き出し。押すと小窓でチャットが開く。✕・Esc で閉じる</li>
+    <li>スマートフォン：押すと全画面で開き、✕ で閉じる</li>
+    <li>商品ページ・カート・マイページなど主要なページすべてにボタンが出る</li>
+    <li>ページを移動しても、同じタブなら会話が続く</li>
+    <li>ボタンが EC サイトの他のボタン（カート・ページ上部へ戻る等）と重ならない</li>
+  </ul>
+
+  <h3>11.4 公開当日・直後</h3>
+  <ul>
+    <li>公開から数時間は「リアルタイム監視」を開いておき、おかしな回答が無いか見る。</li>
+    <li>初日の終わりに「改善候補」「AI モデル設定（費用）」「メール通知（最近の送信）」を確認する。</li>
+    <li>問題があればタグを外す（またはコメントアウトする）だけで、EC サイトからチャットを消せます。</li>
+  </ul>
+  <p class="small">詳しくは：<code>docs/widget.md</code></p>
+</section>
+
+<!-- ============ 12 ============ -->
+<section class="chapter">
+  <h2><span class="no">12</span>日常の運用</h2>
+
+  <h3>12.1 お問い合わせへの対応（毎日）</h3>
+  <div class="flow" style="grid-template-columns: repeat(5,1fr)">
+    <div class="s"><b>①</b>お客様がフォームを送信 → チケット作成</div>
+    <div class="s"><b>②</b>担当者に通知メール</div>
+    <div class="s"><b>③</b>管理画面で会話・相談内容を確認</div>
+    <div class="s"><b>④</b>「担当者として回答」（必要なら「AI で下書き」→ 必ず修正）</div>
+    <div class="s"><b>⑤</b>お客様の画面に表示＋お知らせメール → チケットを完了に</div>
+  </div>
+  <ul>
+    <li><b>14 日以内に回答</b>してください。それを過ぎるとお客様は回答を見られません。</li>
+    <li>メールアドレスを書かなかったお客様は、同じ端末・同じブラウザでチャットを開いたときにしか回答を見られません。</li>
+    <li>「AI で下書き」は入力欄に下書きを入れるだけです。内容を確認・修正してから送信します。下書きには、お客様のメールアドレスや注文データは AI に送られません。</li>
+    <li>返品・交換・返金・不良品・健康に関わる相談は、社内のルールに従って判断します（チャットで返金処理はしません）。</li>
+  </ul>
+
+  <h3>12.2 定期作業</h3>
+  <table>
+    <thead><tr><th style="width:13%">頻度</th><th style="width:30%">作業</th><th>場所・方法</th></tr></thead>
+    <tbody>
+      <tr><td>毎日</td><td>チケット・お問い合わせへの回答</td><td>「チケット」「リアルタイム監視」</td></tr>
+      <tr><td>毎日</td><td>注文データの取り込み</td><td>「注文」→「JSON を取り込む」（第 8 章）</td></tr>
+      <tr><td>毎日</td><td>楽天・Amazon の問い合わせ（使う場合）</td><td>各タブの「未対応」</td></tr>
+      <tr><td>毎週</td><td>改善候補の確認と FAQ の追加・修正</td><td>「ナレッジベース」→「改善候補」。FAQ で対応したら「対応済み」、いたずら・業務外なら「対応不要」</td></tr>
+      <tr><td>毎週</td><td>AI の費用・メール送信の失敗の確認</td><td>「AI モデル設定」→「利用状況・費用（推定）」（正確な請求額は Anthropic Console）、「メール通知」→「最近の送信」</td></tr>
+      <tr><td>サイト更新時</td><td>ナレッジベースの再取得</td><td>「ナレッジベース」→「公式サイトから再取得」</td></tr>
+      <tr><td>毎月</td><td>バックアップが取れているか</td><td>サーバー担当：<code>/var/log/ai-support-backup.log</code>（毎日 3:00 に自動、14 日分保持）</td></tr>
+      <tr><td>90 日ごと</td><td>楽天 licenseKey の更新（使う場合）</td><td>第 13 章。期限をカレンダーで管理</td></tr>
+      <tr><td>随時</td><td>プログラムの更新</td><td>サーバー担当：<code>git pull</code> → <code>setup.sh</code> 再実行（データと設定は保持）。更新前にバックアップ</td></tr>
+    </tbody>
+  </table>
+
+  <h3>12.3 見ておきたい数字</h3>
+  <table>
+    <thead><tr><th style="width:26%">数字</th><th>見方</th></tr></thead>
+    <tbody>
+      <tr><td>AI 自己解決率</td><td>回答を返せた割合（自動判定）。下がったらナレッジベースの不足を疑う。</td></tr>
+      <tr><td>満足度</td><td>👍 / 👎 の割合。👎 の回答は改善候補に出る。</td></tr>
+      <tr><td>お問い合わせ件数</td><td>担当者の作業量の目安。急に増えたら AI の回答に問題がないか確認。AI 回答数が上限に近い日が続く場合も要確認。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============ 13 ============ -->
+<section class="chapter">
+  <h2><span class="no">13</span>楽天・Amazon 問い合わせの連携（任意）</h2>
+  <p>楽天市場・Amazon の購入者からの問い合わせを、同じ管理画面で読んで回答できます。使わない場合は設定不要です（タブには「未設定」と表示されます）。</p>
+
+  <h3>13.1 楽天問い合わせ</h3>
+  <ol>
+    <li>楽天 RMS で WEB SERVICE（問い合わせ管理 API）の利用を申し込み、serviceSecret・licenseKey・店舗 ID を取得する。</li>
+    <li>サーバーの設定に <code>RAKUTEN_SERVICE_SECRET</code>・<code>RAKUTEN_LICENSE_KEY</code>・<code>RAKUTEN_SHOP_ID</code> を書いて再起動する。</li>
+    <li>「楽天問い合わせ」タブ上部が「楽天 API」になっていることを確認し、「今すぐ取得」。</li>
+  </ol>
+  <ul>
+    <li>回答は楽天に送れたときだけ保存されます。「完了」は楽天側と同期します。</li>
+    <li><b>licenseKey は 90 日で期限切れ</b>になります。期限前に RMS で再発行し、設定を書き換えて再起動してください。切れると取得・送信がすべて失敗します。</li>
+  </ul>
+  <div class="warn"><b class="t">本番で使う前に</b>
+    API の呼び出し方は公開されている第三者の資料をもとに作っています。RMS の正式な仕様と合っているか確認し、まず「取得」だけを行って件数・内容が R-Messe と一致することを確かめてから、社内のテスト注文で回答の送信・完了を 1 回試してください。</div>
+
+  <h3>13.2 Amazon 問い合わせ</h3>
+  <p>Amazon には購入者メッセージを読む API が無いため、メールで連携します。</p>
+  <ol>
+    <li>Amazon 専用のメールボックスを用意する（例：<code>amazon@会社のドメイン</code>）。</li>
+    <li>セラーセントラルで、購入者メッセージの通知先、かつ<b>メッセージを送信できるアドレス</b>として登録する。</li>
+    <li>アプリ パスワードを発行し、<code>AMAZON_IMAP_HOST</code>・<code>AMAZON_IMAP_USER</code>・<code>AMAZON_IMAP_PASSWORD</code>・<code>AMAZON_EMAIL_FROM</code> と SMTP の設定を書いて再起動する。</li>
+  </ol>
+  <ul>
+    <li>メールボックスは読み取り専用で読みます（既読にしない・消さない）。回答は Amazon の中継アドレスにだけ送ります。</li>
+    <li>状態（未対応 / 対応中 / 完了）は本システムの中だけで管理します。</li>
+    <li>「AI で下書き」は Amazon の規則（外部リンク・連絡先・宣伝・レビュー依頼の禁止）に沿って作ります。送信前に必ず確認してください。</li>
+  </ul>
+  <div class="warn"><b class="t">本番で使う前に</b>
+    Amazon の転送メールの形式は公開情報からの想定です。実際のメッセージを数通受け取り、メッセージ部分・件名・注文番号が正しく表示されるか、回答がセラーセントラルに残り購入者に届くかを確認してください。</div>
+  <p class="small">操作説明：<code>docs/rakuten-inquiry-operation.md</code>・<code>docs/amazon-inquiry-operation.md</code></p>
+</section>
+
+<!-- ============ 14 ============ -->
+<section class="chapter">
+  <h2><span class="no">14</span>会員連携（第 2 期の予定）</h2>
+  <p>EC サイトにログインしている会員は、メールアドレスを入れずに自分の注文を確認でき、ようこそメッセージに呼び名（「〇〇さん」）が出る機能です。</p>
+
+  <h3>現在の状態（第 1 期）</h3>
+  <ul>
+    <li>本システム側の仕組みは完成しており、開発環境では偽の EC サイトで動作を確認済みです。</li>
+    <li><b>本番では EC-CUBE と未接続のため、全員がゲスト</b>として扱われます（ようこそメッセージは「ゲスト様、…」、注文照会は注文番号＋メールアドレス）。公開には影響しません。</li>
+  </ul>
+
+  <h3>第 2 期に必要な作業</h3>
+  <table>
+    <thead><tr><th style="width:30%">作業</th><th>内容</th></tr></thead>
+    <tbody>
+      <tr><td>EC-CUBE 側の追加開発</td><td>ログイン中の会員に、署名付きの短い有効期限のトークンを発行する URL（<code>POST /chat/token</code>）を追加する。</td></tr>
+      <tr><td>会員の注文を読む仕組み</td><td>EC-CUBE の Web API などから、会員の最近の注文・配送状況を取得する。</td></tr>
+      <tr><td>鍵の共有</td><td>EC-CUBE と本システムで同じ署名の鍵（32 文字以上）を環境変数に設定する（<code>MEMBER_TOKEN_SECRET</code>）。</td></tr>
+      <tr><td>タグの変更</td><td>EC サイトのタグに <code>data-member-token-url="/chat/token"</code> を追加する。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>確認が必要なこと</h3>
+  <ul>
+    <li>EC-CUBE のバージョン（2 系 / 3 系 / 4 系）と、自社サーバーか公式クラウド版か（クラウド版で追加開発ができない場合は方式を見直し）。</li>
+    <li>EC-CUBE の追加開発を誰が行い、保守するか。</li>
+    <li>Web API プラグインの有無、会員ごとの注文・配送会社・追跡番号が取れるか。</li>
+    <li>EC-CUBE の標準にはニックネームが無いため、ニックネームを出すには項目の追加が必要（無ければ「姓＋様」）。</li>
+  </ul>
+  <p class="small">要件の詳細：<code>docs/member-requirements.md</code>・<code>docs/improvements-v19.md</code></p>
+</section>
+
+<!-- ============ 15 ============ -->
+<section class="chapter">
+  <h2><span class="no">15</span>セキュリティと個人情報</h2>
+
+  <h3>15.1 システムで行っている対策（概要）</h3>
+  <ul>
+    <li>管理画面はログイン必須（12 時間で切れる。ログイン試行は 10 分に 5 回まで）。必要なら社内の IP だけに制限できます。</li>
+    <li>API キー・メールのパスワードはサーバーの設定ファイルだけに置き、画面には表示しません。</li>
+    <li>回答の表示はサーバーで安全な形にしてから行い、お客様の入力はすべて無害化して表示します。</li>
+    <li>AI に送る会話からメールアドレスを伏せ字にします。通知メールには会話の本文・お客様のアドレスを入れません。</li>
+    <li>IP ごと・1 日あたりの回数制限で、いたずら・過剰な課金を防ぎます。</li>
+  </ul>
+
+  <h3>15.2 プライバシーポリシーで確認すること</h3>
+  <ul>
+    <li>チャットの内容を記録すること（保存期間：初期値 90 日）。</li>
+    <li>回答のために、会話の内容を AI サービス（Anthropic 社・米国）に送ること。</li>
+    <li>フォームに書かれたメールアドレスは、回答のお知らせにだけ使うこと（チケット完了から 14 日で削除）。</li>
+    <li>注文データ（メールアドレス・購入内容）を本システムに保存すること（自動削除はされません）。</li>
+  </ul>
+
+  <h3>15.3 現時点で未対応の項目と、運用での対策</h3>
+  <p>2026 年 12 月の点検で見つかった項目です（重大な脆弱性はありません）。修正されるまでは、次の運用でリスクを下げてください。</p>
+  <table>
+    <thead><tr><th style="width:36%">項目</th><th>運用での対策</th></tr></thead>
+    <tbody>
+      <tr><td><code>APP_ENV</code> を設定し忘れると開発モードで動く</td><td>第 6 章の通り必ず <code>production</code> にし、<code>/docs</code> が表示されないことを確認する。</td></tr>
+      <tr><td>管理画面から AI の接続先を変更できる</td><td>管理者のパスワードを厳重に管理し、管理画面を社内 IP に制限する。接続先は変更しない。</td></tr>
+      <tr><td>AI の回答に外部のリンクが出ることがある</td><td>リアルタイム監視・改善候補で不審なリンクが無いか見る。管理画面で回答中のリンクを不用意に開かない。</td></tr>
+      <tr><td>本人確認の失敗回数が、新しい会話で戻る</td><td>回数制限（IP ごと）で抑えている。不審な照会が続く場合はサーバー担当に相談。</td></tr>
+      <tr><td>1 日の AI 上限が全員で共通</td><td>上限に達した日が続く場合は、アクセス元を確認する（上限に達しても費用は増えない）。</td></tr>
+      <tr><td>ログアウトしてもログイン情報が 12 時間有効</td><td>共用の PC で管理画面を使わない。漏れた疑いがあればパスワードを変更する（全員のログインが無効になる）。</td></tr>
+      <tr><td>お客様が AI の指示文を聞き出せる</td><td>手動 FAQ に社内情報を書かない（第 7 章）。</td></tr>
+    </tbody>
+  </table>
+  <p class="small">詳細：<code>docs/security.md</code>・<code>docs/bug-list.md</code></p>
+</section>
+
+<!-- ============ 16 ============ -->
+<section class="chapter">
+  <h2><span class="no">16</span>困ったとき</h2>
+  <table>
+    <thead><tr><th style="width:32%">症状</th><th>確認すること</th></tr></thead>
+    <tbody>
+      <tr><td>EC サイトにチャットのボタンが出ない</td><td>タグが全ページに入っているか。<code>EMBED_ALLOWED_ORIGINS</code> に EC サイトのアドレス（<code>https://</code> から）があるか、再起動したか。EC サイトの CSP。</td></tr>
+      <tr><td>ボタンは出るが、開くと空白・エラー</td><td>チャットのドメインを直接開けるか。<code>EMBED_ALLOWED_ORIGINS</code> の綴り（<code>www</code> の有無）。</td></tr>
+      <tr><td>AI が答えず、決まった回答だけになる</td><td>「AI モデル設定」の接続テストのエラー内容。API キー。本日の上限に達していないか。Anthropic Console の残高・上限。</td></tr>
+      <tr><td>回答の内容が古い・間違っている</td><td>公式サイトから再取得したか。手動 FAQ で上書きしているか。商品説明・特定商取引法の表記に古い記載が残っていないか。</td></tr>
+      <tr><td>注文照会で「見つかりません」と出る</td><td>その注文を取り込んだか。注文番号が 6 桁か。メールアドレスが注文時のものか。</td></tr>
+      <tr><td>通知メールが届かない</td><td>「メール通知」タブの警告と「最近の送信」の失敗理由。テストメール。SMTP の設定と再起動。アプリ パスワード。ポート（587 / 465）。迷惑メールフォルダ。</td></tr>
+      <tr><td>お客様に「回答が届きました」が届かない</td><td>お客様がフォームにメールアドレスを書いたか。<code>SMTP_HOST</code> と <code>PUBLIC_BASE_URL</code> の両方。SPF・DKIM。</td></tr>
+      <tr><td>お客様が担当者の回答を見られない</td><td>回答から 14 日以内か。同じ端末・ブラウザで開いているか（プライベートモード・データ消去では見られない）。</td></tr>
+      <tr><td>「リクエストが多すぎます」と出る</td><td>回数制限。社内テストで同じ IP から多数送った場合は数分待つ。</td></tr>
+      <tr><td>管理画面にログインしても戻される</td><td>ブラウザの Cookie が有効か。サーバーの時刻のずれ。</td></tr>
+      <tr><td>画面が開かない（502 エラー）</td><td>サーバー担当：<code>sudo systemctl status ai-support</code>・<code>sudo journalctl -u ai-support -n 50</code></td></tr>
+      <tr><td>設定を変えたのに反映されない</td><td>再起動したか：<code>sudo systemctl restart ai-support</code></td></tr>
+      <tr><td>楽天タブで HTTP 401</td><td>licenseKey の期限切れ（90 日）。再発行して設定し、再起動。</td></tr>
+    </tbody>
+  </table>
+
+  <h3>データを元に戻す（サーバー担当）</h3>
+<pre>sudo systemctl stop ai-support
+cd /opt/ai-support/backend/data
+sudo rm -f app.db-wal app.db-shm
+sudo sh -c 'gunzip -c /var/backups/ai-support/app-YYYYMMDD-HHMMSS.db.gz &gt; app.db'
+sudo chown aisupport:aisupport app.db
+sudo systemctl start ai-support</pre>
+
+</section>
+
+<section class="chapter">
+  <h2><span class="no">付</span>関連資料の一覧（<code>docs/</code> フォルダ）</h2>
+  <p>詳しい手順や仕様は、システムに同梱の次の資料を参照してください。</p>
+  <table>
+    <thead><tr><th style="width:36%">資料</th><th>内容</th></tr></thead>
+    <tbody>
+      <tr><td><code>deployment.md</code></td><td>サーバー構築・運用・トラブル対応</td></tr>
+      <tr><td><code>configuration.md</code></td><td>環境変数の全一覧</td></tr>
+      <tr><td><code>widget.md</code></td><td>EC サイトへの埋め込み</td></tr>
+      <tr><td><code>knowledge-base.md</code></td><td>ナレッジベースの取得・手動登録・改善候補</td></tr>
+      <tr><td><code>mail-notification.md</code></td><td>メール通知の設定手順</td></tr>
+      <tr><td><code>api.md</code></td><td>API（注文の取り込み形式を含む）</td></tr>
+      <tr><td><code>security.md</code></td><td>セキュリティと個人情報</td></tr>
+      <tr><td><code>classification-and-rules.md</code></td><td>分類と有人対応のルール</td></tr>
+      <tr><td><code>rakuten-inquiry-operation.md</code> / <code>amazon-inquiry-operation.md</code></td><td>楽天・Amazon タブの操作説明</td></tr>
+      <tr><td><code>member-requirements.md</code></td><td>会員連携の要件</td></tr>
+    </tbody>
+  </table>
+</section>
+
+</body>
+</html>
